@@ -127,7 +127,7 @@
 // and the robot is LAN-only, exactly as before. Set it to your Railway URL (no
 // trailing slash) and the app works from anywhere, with no IP to configure.
 // Live-changeable: /set is no use for a string, so use /cloud?url=https://...
-#define CLOUD_URL         ""
+#define CLOUD_URL         "https://vacuum-robot-production.up.railway.app"
 #define CLOUD_PERIOD_MS   1500    // how often to report in
 #define CLOUD_MAP_EVERY   4       // ... and how often that carries the 5 KB map
 

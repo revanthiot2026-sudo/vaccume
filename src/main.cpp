@@ -116,6 +116,10 @@ uint32_t lidarBytes = 0;
 String cloudUrl = CLOUD_URL;
 uint32_t cloudOk = 0, cloudFail = 0;
 int cloudCode = 0;                   // last HTTP status, surfaced in /state
+// Single command handed from the network core to the driving core. One slot is
+// enough: the server sends at most one per check-in and loop() collects it in ms.
+static char cloudPending[64] = {0};
+static volatile bool cloudHasCmd = false;
 uint16_t veerMm = VEER_MM, minTurnMm = MIN_TURN_MM;
 // Turn speed was the one wheel speed with no runtime knob, so a robot whose
 // weaker motor cannot manage it stalls on every turn no matter how far `cruise`
@@ -744,6 +748,8 @@ String stateJson();
 String mapJson();
 String schedJson();
 bool applySchedQuery(const String& qs);
+void cloudTask(void*);
+void runPendingCloudCommand();
 
 void sendJson(const String& s) {
   server.sendHeader("Access-Control-Allow-Origin", "*");   // harmless; the Node proxy doesn't need it
@@ -1124,6 +1130,11 @@ void setup() {
   Wire.setClock(100000);
   setupToF();
 
+  if (cloudUrl.length() > 8) {
+    xTaskCreatePinnedToCore(cloudTask, "cloud", 8192, nullptr, 1, nullptr, 0);
+    Serial.println("Cloud check-in: " + cloudUrl);
+  }
+
   Serial2.begin(lidarBaud, SERIAL_8N1, PIN_LIDAR_RX, -1);
 
   WiFi.mode(WIFI_STA);
@@ -1183,6 +1194,19 @@ static void runCloudCommand(const String& body) {
   const int a = k + 7, b = body.indexOf('"', a);
   if (b <= a) return;
   const String c = body.substring(a, b);
+  // Do NOT act on it here: this runs on the network core, and applyCommand() moves
+  // motors and changes mode. Hand it to loop() and let the driving core do it.
+  if (cloudHasCmd) return;                      // previous one not collected yet
+  strncpy(cloudPending, c.c_str(), sizeof cloudPending - 1);
+  cloudPending[sizeof cloudPending - 1] = ' ';
+  cloudHasCmd = true;
+}
+
+// Run on the driving core, from loop().
+void runPendingCloudCommand() {
+  if (!cloudHasCmd) return;
+  const String c(cloudPending);
+  cloudHasCmd = false;
   const int i = c.indexOf(':');
   if (i <= 0) return;
   const String kind = c.substring(0, i), rest = c.substring(i + 1);
@@ -1219,6 +1243,18 @@ void cloudCheckin() {
   if (cloudCode == 200) { cloudOk++; runCloudCommand(http.getString()); }
   else cloudFail++;
   http.end();
+}
+
+// The POST above takes well over a second - TLS handshake plus a round trip to a
+// datacentre - and loop() is what reads the sensors and runs the avoidance. Calling
+// it from there made loopMaxMs 1632: at cruise the robot covered 290 mm with its
+// eyes shut, every check-in. The ESP32 has two cores and Arduino only uses one, so
+// the network lives on the other.
+void cloudTask(void*) {
+  for (;;) {
+    cloudCheckin();
+    vTaskDelay(pdMS_TO_TICKS(CLOUD_PERIOD_MS));
+  }
 }
 
 // ----------------------------------------------------------------------- loop
@@ -1285,8 +1321,7 @@ void loop() {
 
   if (now - tNet >= 5) { tNet = now; server.handleClient(); }
 
-  static uint32_t tCloud = 0;
-  if (now - tCloud >= CLOUD_PERIOD_MS) { tCloud = now; cloudCheckin(); }
+  runPendingCloudCommand();          // whatever the network core collected
 
   // Rejoin whenever the hotspot drops, restarts or changes band — no power cycle.
   // The app finds the robot again by Machine ID even if the IP changed.
