@@ -1,0 +1,306 @@
+#pragma once
+// Autonomous coverage planner — pure logic, no Arduino calls, so `pio test` can
+// drive it off-board with synthetic sensor data.
+//
+// Pattern: boustrophedon (serpentine), the same lawnmower pattern most robot
+// vacuums use. Drive a straight lane until something blocks the way, back off,
+// turn 90 degrees, shift across by one lane width, turn 90 degrees again, and
+// run the next lane in the opposite direction.
+//
+//   lane 1  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> |
+//                                          shift   v
+//   lane 2  <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+//   v shift
+//   lane 3  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+//
+// When a lane cannot be started because the shift is also blocked, the planner
+// gives up on the pattern and escapes toward the widest gap the LiDAR can see.
+
+#include <stdint.h>
+#include <math.h>
+
+#ifndef PLANNER_PI
+#define PLANNER_PI 3.14159265358979323846f
+#endif
+
+// Everything the planner is allowed to know about the world.
+struct SensorView {
+  uint16_t frontMm = 0;        // nearest LiDAR return in the forward cone (0 = nothing)
+  uint16_t frontLeftMm = 0;    // LiDAR ~20-60 deg left
+  uint16_t frontRightMm = 0;   // LiDAR ~20-60 deg right
+  uint16_t tofLeftMm = 0;      // side ToF (0 = sensor absent / no reading)
+  uint16_t tofRightMm = 0;
+  bool cliffLeft = false;
+  bool cliffRight = false;
+  uint16_t bestGapMm = 0;      // range of the widest opening
+  float bestGapDeg = 0;        // its bearing, -180..180, 0 = straight ahead
+  uint8_t frontBlocked = 0;    // 5-degree sectors across the forward arc that are close
+};
+
+// Wheel velocities in mm/s, + = forward.
+struct Motion {
+  float l = 0, r = 0;
+};
+
+enum PlanPhase : uint8_t {
+  PH_LANE,        // running a cleaning lane
+  PH_BACKUP,      // reversing away from what blocked us
+  PH_TURN_A,      // first 90 deg of the lane change
+  PH_SHIFT,       // crossing to the next lane
+  PH_TURN_B,      // second 90 deg; now facing back down the room
+  PH_ESCAPE,      // boxed in: rotate toward the widest gap
+  PH_STUCK,       // give up, tell the human
+  PH_COMPLETE     // covered the target area
+};
+
+struct PlannerCfg {
+  float cruiseMmps = 180;
+  float turnMmps = 120;
+  uint16_t stopMm = 250;       // obstacle distance that ends a lane
+  uint16_t cliffStopMm = 0;    // unused placeholder; cliffs are boolean
+  uint16_t sideClearMm = 120;  // closer than this on a side ToF = wall hugging
+  float laneWidthMm = 220;     // how far to shift between lanes
+  float backupMm = 120;        // how far to reverse after a block
+  uint8_t maxEscapes = 6;      // consecutive failed lane changes before STUCK
+  // What to do once the reverse is done. true: turn toward open space and drive on
+  // -- reverse, change direction, go forward. false: the serpentine lane change
+  // (turn 90, shift one lane width, turn 90 back), which covers a room more evenly
+  // but shuffles through two turns and a sideways crawl at every obstacle.
+  bool escapeOnBlock = true;
+  // Steering around obstacles rather than stopping for them. Reversing and turning
+  // 90 degrees for every chair leg is slow and reads as the robot going in circles;
+  // leaning past it keeps the lane straight and the robot moving forward.
+  uint16_t veerMm = 450;       // start leaning away at this range
+  uint16_t minTurnMm = 120;    // inside this there is no room to steer: reverse
+  float veerGain = 0.6f;       // how hard to lean. 0 = never steer, straight on
+  // Sectors of the forward arc that must be blocked before the robot stops trying to
+  // steer round and backs off instead. The arc is +/-30 degrees, so 13 sectors wide:
+  // 1-2 is a chair leg the veer will clear, 5 is something as wide as the robot.
+  uint8_t wallSectors = 5;
+};
+
+class Planner {
+ public:
+  PlannerCfg cfg;
+
+  void begin(float headingRad) {
+    phase_ = PH_LANE;
+    turnLeft_ = true;
+    escapes_ = 0;
+    lanes_ = 0;
+    segStart_ = 0;
+    targetHeading_ = headingRad;
+    blockedReason_ = 0;
+  }
+
+  PlanPhase phase() const { return phase_; }
+  uint8_t lanes() const { return lanes_; }
+  uint8_t escapes() const { return escapes_; }
+
+  // Immediate danger: a cliff, or something practically touching the front.
+  // Checked before anything else and on every tick.
+  static bool emergency(const SensorView& s, const PlannerCfg& c) {
+    if (s.cliffLeft || s.cliffRight) return true;
+    if (s.frontMm && s.frontMm < c.stopMm / 3) return true;
+    return false;
+  }
+
+  // travelledMm: distance covered since the last call to resetSegment(), used to
+  // measure the backup and the lane shift. headingRad: current pose heading.
+  Motion step(const SensorView& s, float headingRad, float travelledMm) {
+    const bool cliff = s.cliffLeft || s.cliffRight;
+    // The side ToFs point forward-ish and are the only obstacle sense if the LiDAR
+    // is silent, so they stop the robot too — not just the LiDAR cone.
+    const bool frontBlocked = (s.frontMm && s.frontMm < cfg.stopMm) ||
+                              (s.tofLeftMm && s.tofLeftMm < cfg.stopMm) ||
+                              (s.tofRightMm && s.tofRightMm < cfg.stopMm);
+
+    switch (phase_) {
+      case PH_LANE: {
+        // Reverse only when there is genuinely no room to steer out of it. Anything
+        // further off than minTurnMm gets driven around, not backed away from.
+        // Close on ONE side is normal - that is a wall, and the answer is to lean
+        // away and keep going. Only reverse when the way forward is shut.
+        //
+        // The width test is what stops the robot walking into things it cannot lean
+        // past. Without it the ONLY reverse trigger was something inside minTurnMm
+        // (120 mm), so a wide object dead ahead - one sitting between the two ToFs,
+        // where neither of them can see it - was handed to the veer steering, which
+        // leaned at it all the way in and never backed off.
+        const bool tooClose  = s.frontMm && s.frontMm < cfg.minTurnMm;
+        const bool tooWide   = s.frontMm && s.frontMm < cfg.stopMm &&
+                               s.frontBlocked >= cfg.wallSectors;
+        const bool pinched   = s.tofLeftMm  && s.tofLeftMm  < cfg.minTurnMm &&
+                               s.tofRightMm && s.tofRightMm < cfg.minTurnMm;
+        const bool cornered = tooClose || tooWide || pinched;
+        if (cliff || cornered) {
+          blockedReason_ = cliff ? 'C' : 'F';
+          enter(PH_BACKUP, travelledMm, headingRad);
+          return {-cfg.turnMmps, -cfg.turnMmps};
+        }
+        // A decent clear run means it is not boxed in any more, so stop counting
+        // down to STUCK. Without this the escapes only ever accumulate.
+        if (travelledMm - segStart_ >= cfg.laneWidthMm) escapes_ = 0;
+        return steerAlongLane(s);
+      }
+
+      case PH_BACKUP: {
+        // A cliff sensor that never clears used to reverse the robot forever: this
+        // returned "keep retreating" unconditionally, and the STUCK path below only
+        // counts failed *escapes*, so it was unreachable from here. The robot drove
+        // backwards across the room until it hit something. Past a few backup
+        // lengths the floor is not the problem, the sensor is — stop and name it.
+        if (cliff) {
+          if (travelledMm - segStart_ >= cfg.backupMm * 4) { phase_ = PH_STUCK; return {0, 0}; }
+          return {-cfg.turnMmps, -cfg.turnMmps};
+        }
+        if (travelledMm - segStart_ >= cfg.backupMm) {
+          lanes_++;
+          if (cfg.escapeOnBlock) {
+            // Reversed far enough: face open space and drive on.
+            if (++escapes_ >= cfg.maxEscapes) { phase_ = PH_STUCK; return {0, 0}; }
+            targetHeading_ = wrap(headingRad + escapeBearing(s));
+            enter(PH_ESCAPE, travelledMm, headingRad);
+          } else {
+            // A boustrophedon needs the U-turn to alternate: left at one end of the
+            // room, right at the other. Picking the side from the ToFs every time
+            // (as this did) turns the robot straight back into the lane it has just
+            // finished. Only the FIRST turn chooses, by whichever side has room.
+            if (lanes_ <= 1 && s.tofLeftMm && s.tofRightMm) turnLeft_ = s.tofLeftMm > s.tofRightMm;
+            else turnLeft_ = !turnLeft_;
+            targetHeading_ = wrap(headingRad + (turnLeft_ ? PLANNER_PI / 2 : -PLANNER_PI / 2));
+            enter(PH_TURN_A, travelledMm, headingRad);
+          }
+          return turnToward(headingRad);
+        }
+        return {-cfg.turnMmps, -cfg.turnMmps};
+      }
+
+      case PH_TURN_A: {
+        if (facing(headingRad)) {
+          enter(PH_SHIFT, travelledMm, headingRad);
+          return {cfg.cruiseMmps, cfg.cruiseMmps};
+        }
+        return turnToward(headingRad);
+      }
+
+      case PH_SHIFT: {
+        if (cliff || frontBlocked) {
+          // Cannot cross to the next lane: the room ends here, or furniture is in
+          // the way. Try to escape rather than grinding against it.
+          if (++escapes_ >= cfg.maxEscapes) { phase_ = PH_STUCK; return {0, 0}; }
+          enter(PH_ESCAPE, travelledMm, headingRad);
+          targetHeading_ = wrap(headingRad + s.bestGapDeg * PLANNER_PI / 180.0f);
+          return turnToward(headingRad);
+        }
+        if (travelledMm - segStart_ >= cfg.laneWidthMm) {
+          targetHeading_ = wrap(headingRad + (turnLeft_ ? PLANNER_PI / 2 : -PLANNER_PI / 2));
+          enter(PH_TURN_B, travelledMm, headingRad);
+          return turnToward(headingRad);
+        }
+        return {cfg.cruiseMmps, cfg.cruiseMmps};
+      }
+
+      case PH_TURN_B: {
+        if (facing(headingRad)) {
+          escapes_ = 0;                       // a clean lane change resets the count
+          enter(PH_LANE, travelledMm, headingRad);
+          return {cfg.cruiseMmps, cfg.cruiseMmps};
+        }
+        return turnToward(headingRad);
+      }
+
+      case PH_ESCAPE: {
+        if (cliff) return {-cfg.turnMmps, -cfg.turnMmps};
+        if (facing(headingRad)) {
+          enter(PH_LANE, travelledMm, headingRad);
+          return {cfg.cruiseMmps, cfg.cruiseMmps};
+        }
+        return turnToward(headingRad);
+      }
+
+      case PH_STUCK:
+      case PH_COMPLETE:
+      default:
+        return {0, 0};
+    }
+  }
+
+  void markComplete() { phase_ = PH_COMPLETE; }
+  char blockedReason() const { return blockedReason_; }
+
+ private:
+  PlanPhase phase_ = PH_LANE;
+  bool turnLeft_ = true;
+  uint8_t escapes_ = 0, lanes_ = 0;
+  float segStart_ = 0, targetHeading_ = 0;
+  char blockedReason_ = 0;
+
+  void enter(PlanPhase p, float travelledMm, float) {
+    phase_ = p;
+    segStart_ = travelledMm;
+  }
+
+  static float wrap(float a) {
+    while (a > PLANNER_PI) a -= 2 * PLANNER_PI;
+    while (a < -PLANNER_PI) a += 2 * PLANNER_PI;
+    return a;
+  }
+
+  float headingError(float headingRad) const { return wrap(targetHeading_ - headingRad); }
+  bool facing(float headingRad) const { return fabsf(headingError(headingRad)) < 0.12f; }  // ~7 deg
+
+  // Which way out: the widest opening the LiDAR found, else away from the tighter
+  // side, else simply the other way from last time so it cannot rock in place.
+  float escapeBearing(const SensorView& s) {
+    if (s.bestGapMm && fabsf(s.bestGapDeg) > 5.0f) return s.bestGapDeg * PLANNER_PI / 180.0f;
+    if (s.tofLeftMm && s.tofRightMm && s.tofLeftMm != s.tofRightMm) turnLeft_ = s.tofLeftMm > s.tofRightMm;
+    else turnLeft_ = !turnLeft_;
+    return turnLeft_ ? PLANNER_PI / 2 : -PLANNER_PI / 2;
+  }
+
+  Motion turnToward(float headingRad) const {
+    return headingError(headingRad) > 0 ? Motion{-cfg.turnMmps, cfg.turnMmps}
+                                        : Motion{cfg.turnMmps, -cfg.turnMmps};
+  }
+
+  // 0 at `far`, 1 at `near` or closer. One shape for every "how hard do I lean".
+  static float urgency(uint16_t dist, uint16_t near, uint16_t far) {
+    if (!dist || dist >= far || far <= near) return 0.0f;
+    return dist <= near ? 1.0f : (float)(far - dist) / (float)(far - near);
+  }
+
+  // Straight down the lane while it is clear; lean past whatever is ahead as it
+  // closes. bias: +1 = hard left, -1 = hard right, 0 = dead straight.
+  Motion steerAlongLane(const SensorView& s) const {
+    float bias = 0;
+
+    // LiDAR ahead: lean toward the widest opening it can find.
+    const float fu = urgency(s.frontMm, cfg.minTurnMm, cfg.veerMm);
+    if (fu > 0) {
+      float dir;
+      if (s.bestGapMm) {
+        dir = s.bestGapDeg / 45.0f;
+      } else {                                   // no clear run: use the quarters
+        const uint16_t L = s.frontLeftMm ? s.frontLeftMm : 8000;
+        const uint16_t R = s.frontRightMm ? s.frontRightMm : 8000;
+        dir = (L > R) ? 1.0f : -1.0f;
+      }
+      dir = dir > 1.0f ? 1.0f : dir < -1.0f ? -1.0f : dir;
+      bias = dir * fu;
+    }
+
+    // The side ToFs see the low obstacles the LiDAR's single scan plane passes
+    // straight over, so they outvote it. The nearer side pushes the robot away:
+    // something on the left means lean right, and keep going.
+    const float lu = urgency(s.tofLeftMm,  cfg.sideClearMm, cfg.stopMm);
+    const float ru = urgency(s.tofRightMm, cfg.sideClearMm, cfg.stopMm);
+    if (lu > 0 || ru > 0) {
+      const float tb = (lu >= ru) ? -lu : ru;
+      if (fabsf(tb) > fabsf(bias)) bias = tb;
+    }
+
+    const float turn = cfg.cruiseMmps * cfg.veerGain * bias;
+    return {cfg.cruiseMmps - turn, cfg.cruiseMmps + turn};
+  }
+};

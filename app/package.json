@@ -1,0 +1,16 @@
+{
+  "name": "adaptive-vacuum-app",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js",
+    "mock": "node mock-esp32.mjs",
+    "test:pair": "node test-pair.mjs"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  }
+}
