@@ -62,6 +62,61 @@ const clean = (u) => {
 };
 const basic = (id, key) => 'Basic ' + Buffer.from(`${id}:${key}`).toString('base64');
 
+/* ------------------------------------------------------------ device relay */
+// The robot lives on a home LAN behind NAT. A server in a datacentre can never
+// reach into that, so once this app is deployed the direction has to invert: the
+// robot POSTs its telemetry here and collects any pending command in the reply.
+// That is also why pairing needs no address - the robot finds the server, and the
+// server already knows which machines have checked in.
+//
+// State is in memory on purpose. A restart loses it and every robot re-appears
+// within a couple of seconds on its next check-in; persisting it would only serve
+// stale telemetry to the UI after a deploy.
+const devices = new Map();          // machineId -> { key, state, map, sched, at, queue }
+const DEVICE_STALE_MS = 15000;      // no check-in for this long = offline
+
+const device = (id) => devices.get(String(id || '').toUpperCase());
+const deviceLive = (d) => !!d && Date.now() - d.at < DEVICE_STALE_MS;
+
+// Robots check in here. `key` is the machine password, and the first check-in for a
+// machine ID claims it: there is no pre-shared list, the password IS the shared
+// secret between the robot and whoever pairs with it.
+app.post('/api/device/checkin', (req, res) => {
+  const id = String(req.body?.id || '').toUpperCase();
+  const key = String(req.body?.key || '');
+  if (!id || !key) return res.status(400).json({ ok: false, error: 'id and key required' });
+
+  let d = devices.get(id);
+  if (!d) { d = { key, queue: [], at: 0 }; devices.set(id, d); }
+  if (d.key !== key) return res.status(401).json({ ok: false, error: 'wrong password' });
+
+  if (req.body.state) d.state = req.body.state;
+  if (req.body.map) d.map = req.body.map;
+  if (req.body.sched) d.sched = req.body.sched;
+  d.at = Date.now();
+
+  // One instruction per check-in keeps the reply small and the ordering obvious.
+  res.json({ ok: true, cmd: d.queue.shift() || null, want: d.map ? '' : 'map' });
+});
+
+// Queue something for the robot to do on its next check-in. Commands are fire and
+// forget: the robot's own /state is the record of what actually happened.
+function enqueue(req, item) {
+  const d = device(req.get('x-robot-id'));
+  if (!deviceLive(d)) return null;
+  if (d.key !== req.get('x-robot-key')) return null;
+  if (d.queue.length > 16) d.queue.shift();      // a robot that stopped collecting
+  d.queue.push(item);
+  return d;
+}
+
+// Read whatever the robot last sent, if it is still checking in.
+function relayRead(req, field) {
+  const d = device(req.get('x-robot-id'));
+  if (!deviceLive(d) || d.key !== req.get('x-robot-key')) return null;
+  return d[field] ?? null;
+}
+
 async function robotCall(req, pathAndQuery, ms = 2500) {
   const url = clean(req.get('x-robot-url')), id = req.get('x-robot-id'), key = req.get('x-robot-key');
   if (!url || !id || !key) return { ok: false, reason: 'no robot connected' };
@@ -75,7 +130,12 @@ async function robotCall(req, pathAndQuery, ms = 2500) {
   }
 }
 
+// Every robot route below prefers the relay and falls back to reaching across the
+// LAN, so a robot on old firmware keeps working from a laptop on the same Wi-Fi
+// while a deployed copy of this app talks to one that checks in.
 app.get('/api/robot/state', async (req, res) => {
+  const relayed = relayRead(req, 'state');
+  if (relayed) return res.json({ ok: true, state: relayed, via: 'relay' });
   const r = await robotCall(req, '/state');
   res.json(r.ok ? { ok: true, state: r.body } : r);
 });
@@ -84,6 +144,8 @@ app.get('/api/robot/state', async (req, res) => {
 // far more slowly than telemetry, so the Map screen fetches it on its own cadence
 // rather than it riding along with every /state poll.
 app.get('/api/robot/map', async (req, res) => {
+  const relayed = relayRead(req, 'map');
+  if (relayed) return res.json({ ok: true, map: relayed, via: 'relay' });
   const r = await robotCall(req, '/map', 6000);
   res.json(r.ok ? { ok: true, map: r.body } : r);
 });
@@ -92,6 +154,7 @@ app.get('/api/robot/map', async (req, res) => {
 app.get('/api/robot/set', async (req, res) => {
   const { k, v } = req.query;
   if (!k || v === undefined) return res.status(400).json({ ok: false, reason: 'k and v required' });
+  if (enqueue(req, `set:${k}:${v}`)) return res.json({ ok: true, [k]: Number(v), via: 'relay' });
   const r = await robotCall(req, `/set?k=${encodeURIComponent(k)}&v=${encodeURIComponent(v)}`);
   res.json(r.ok ? { ok: true, ...r.body } : r);
 });
@@ -100,12 +163,22 @@ app.get('/api/robot/set', async (req, res) => {
 // (i, en, h, m, d, o, clear) — the robot validates it.
 app.get('/api/robot/sched', async (req, res) => {
   const qs = new URLSearchParams(req.query).toString();
+  const cached = relayRead(req, 'sched');
+  if (cached) {
+    // Writing a slot is queued; reading answers from what the robot last sent, so
+    // the Schedule screen still shows what is really armed in the robot's flash.
+    if (qs) enqueue(req, 'sched:' + qs);
+    return res.json({ ok: true, ...cached, via: 'relay' });
+  }
   const r = await robotCall(req, '/sched' + (qs ? '?' + qs : ''), 4000);
   res.json(r.ok ? { ok: true, ...r.body } : r);
 });
 
 app.post('/api/robot', async (req, res) => {
-  const r = await robotCall(req, `/cmd?c=${encodeURIComponent(req.body?.cmd || '')}`, 3000);
+  const c = String(req.body?.cmd || '');
+  const d = enqueue(req, 'cmd:' + c);
+  if (d) return res.json({ ok: true, cmd: c, status: d.state?.status || '', via: 'relay' });
+  const r = await robotCall(req, `/cmd?c=${encodeURIComponent(c)}`, 3000);
   res.json(r.ok ? { ok: true, ...r.body } : r);
 });
 
@@ -154,6 +227,18 @@ app.post('/api/robot/pair', async (req, res) => {
   const id = String(req.body?.id || '').trim().toUpperCase();
   const key = String(req.body?.key || '');
   if (!id || !key) return res.status(400).json({ ok: false, reason: 'Enter the machine ID and password.' });
+
+  // A robot that checks in needs no address at all - the server already has it.
+  const d = device(id);
+  if (deviceLive(d)) {
+    if (d.key !== key) return res.json({ ok: false, auth: true, reason: `Found ${id}, but the password is wrong.` });
+    return res.json({ ok: true, id, url: '', via: 'relay', state: d.state || {} });
+  }
+  if (d) return res.json({ ok: false, notFound: true,
+    reason: `${id} has not checked in for ${Math.round((Date.now() - d.at) / 1000)} s. Check it is powered on and has Wi-Fi.` });
+
+  // Otherwise fall back to hunting for it on this machine's own network, which only
+  // works when the app and the robot are on the same LAN.
   const url = await findRobot(id, clean(req.body?.url));
   if (!url) {
     return res.json({ ok: false, notFound: true,
@@ -170,5 +255,9 @@ app.post('/api/robot/pair', async (req, res) => {
 });
 
 const port = process.env.PORT || 3000;
-const host = process.env.HOST || '127.0.0.1';
+// Loopback locally, every interface when deployed. A container that binds 127.0.0.1
+// is unreachable from outside itself, so a platform deploy would come up "healthy"
+// and answer nothing. RAILWAY_ENVIRONMENT is set by Railway on every deploy.
+const deployed = !!(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID);
+const host = process.env.HOST || (deployed ? '0.0.0.0' : '127.0.0.1');
 app.listen(port, host, () => console.log(`Vacuum app → http://${host}:${port}`));

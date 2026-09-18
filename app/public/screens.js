@@ -1114,7 +1114,7 @@ function pair(el) {
     <div class="card">
       ${linked ? `<h3>Connected robot</h3>
         <div class="kv"><span>Machine ID</span><b>${esc(s.machineId)}</b></div>
-        <div class="kv"><span>Address</span><b>${esc(s.robotUrl)}</b></div>
+        <div class="kv"><span>Link</span><b>${s.robotUrl ? esc(s.robotUrl) : 'robot reports in by itself'}</b></div>
         <div class="kv"><span>Link</span>${tag(live ? 'Online' : (S.robot.nav || 'Offline'), live ? 't-green' : 't-red')}</div>
         <button class="btn red" id="unpair" style="margin-top:12px">DISCONNECT</button>
         <h3 style="margin-top:22px">Connect a different robot</h3>` : '<h3>Connect your robot</h3>'}
@@ -1122,8 +1122,7 @@ function pair(el) {
         <label class="hint">Machine ID<input id="id" required placeholder="VAC-XXXXXX" autocomplete="username"
           autocapitalize="characters" spellcheck="false" style="text-transform:uppercase"></label>
         <label class="hint">Password<input id="key" type="password" required autocomplete="current-password" placeholder="Robot password"></label>
-        <details><summary class="hint" style="cursor:pointer">Robot not found automatically? Enter its address</summary>
-          <input id="url" placeholder="e.g. 192.168.1.50" spellcheck="false" style="margin-top:8px"></details>
+        <input id="url" type="hidden" value="">
         <button class="btn" type="submit" id="go">CONNECT ROBOT</button>
       </form>
       <div id="msg" style="margin-top:12px"></div>
@@ -1134,8 +1133,9 @@ function pair(el) {
           built into its firmware. Look for the sticker under the robot.</p>
         <p style="margin:0">Lost the sticker? Plug the robot into a PC by USB and open the serial monitor at 115200 baud.
           It prints both every time it starts.</p>
-        <p style="margin:0">The robot must be <b>switched on</b> and on the <b>same Wi-Fi as this PC</b>. The app
-          searches your network for the ID you type, so you never need its IP address.</p>
+        <p style="margin:0">The robot must be <b>switched on</b> and connected to Wi-Fi. It reports in to this
+          app by itself, so you never need an IP address &mdash; the Machine ID and password are enough,
+          wherever the robot is.</p>
       </div>
     </div></div>`;
 
@@ -1151,7 +1151,6 @@ function pair(el) {
     if (!r.ok) {
       msg.innerHTML = `<div class="err">${esc(r.reason)}</div>`;
       if (r.auth) $('#key').select();
-      else if (r.notFound) $('details').open = true;
       return;
     }
     msg.innerHTML = `<div class="ok">✓ Connected to <b>${esc(r.id)}</b> at ${esc(r.url)}. Opening the dashboard…</div>`

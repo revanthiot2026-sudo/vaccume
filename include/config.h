@@ -119,4 +119,16 @@
 #define SCHED_MAX            6     // schedule slots kept on the robot
 #define TZ_MINUTES         330     // local time offset (330 = IST). App can change it.
 
-#define FW_VERSION "1.1.0"
+// ---------------------------------------------------------------------------
+// Cloud check-in
+// ---------------------------------------------------------------------------
+// Where the robot reports in. A home LAN sits behind NAT, so a deployed app can
+// never open a connection inwards - the robot has to reach out. Leave this empty
+// and the robot is LAN-only, exactly as before. Set it to your Railway URL (no
+// trailing slash) and the app works from anywhere, with no IP to configure.
+// Live-changeable: /set is no use for a string, so use /cloud?url=https://...
+#define CLOUD_URL         ""
+#define CLOUD_PERIOD_MS   1500    // how often to report in
+#define CLOUD_MAP_EVERY   4       // ... and how often that carries the 5 KB map
+
+#define FW_VERSION "1.2.0"

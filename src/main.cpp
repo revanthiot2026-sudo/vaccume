@@ -7,6 +7,7 @@
 //   GET /state          telemetry JSON (drives every screen in the app)
 //   GET /scan           72 x 5-degree LiDAR sectors, mm
 //   GET /map            the occupancy + coverage grid the robot has built
+//   GET /cloud?url=..   where to report in to, so a deployed app can reach it
 //   GET /cmd?c=...      start (brushes+vacuum only) | stop (everything) | auto (drive itself)
 //                       home | dock | manual:forward|backward|left|right|stop
 //   GET /set?k=..&v=..  runtime tuning: brush, side, cruise, manual, turn, accel, autostop,
@@ -24,6 +25,8 @@
 #include <VL53L0X.h>
 #include <FastAccelStepper.h>
 #include <Preferences.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 
 #include "config.h"
 #include "secrets.h"
@@ -109,6 +112,10 @@ bool lidarOk = false;
 // once a 0x55 0xAA header is found, so without this a dead wire and a wrong baud
 // rate look identical from the app: both sit at zero.
 uint32_t lidarBytes = 0;
+// Where the robot reports in, and how that is going. Empty = LAN only.
+String cloudUrl = CLOUD_URL;
+uint32_t cloudOk = 0, cloudFail = 0;
+int cloudCode = 0;                   // last HTTP status, surfaced in /state
 uint16_t veerMm = VEER_MM, minTurnMm = MIN_TURN_MM;
 // Turn speed was the one wheel speed with no runtime knob, so a robot whose
 // weaker motor cannot manage it stalls on every turn no matter how far `cruise`
@@ -731,9 +738,25 @@ void checkSchedule() {
 }
 
 // ------------------------------------------------------------------- HTTP API
+// Built once, served two ways: over the LAN by the handlers below, and posted up to
+// the cloud by cloudCheckin(). One formatter, so the two paths cannot drift.
+String stateJson();
+String mapJson();
+String schedJson();
+bool applySchedQuery(const String& qs);
+
 void sendJson(const String& s) {
   server.sendHeader("Access-Control-Allow-Origin", "*");   // harmless; the Node proxy doesn't need it
   server.send(200, "application/json", s);
+}
+
+void handleState() { sendJson(stateJson()); }
+void handleMap()   { sendJson(mapJson()); }
+void handleSched() {
+  String qs;
+  for (int i = 0; i < server.args(); i++) qs += (i ? "&" : "") + server.argName(i) + "=" + server.arg(i);
+  if (!applySchedQuery(qs)) return sendJson("{\"ok\":false,\"error\":\"slot out of range\"}");
+  sendJson(schedJson());
 }
 
 // Wraps a route so it only runs for the owner. A 401 carries WWW-Authenticate,
@@ -765,7 +788,7 @@ int progressPercent() {
   return gmap.coverage();
 }
 
-void handleState() {
+String stateJson() {
   // Normalise the pose into the 0..1 space the web app's map uses.
   float nx = constrain(0.5f + poseX / HOUSE_W_MM, 0.0f, 1.0f);
   float ny = constrain(0.97f - poseY / HOUSE_H_MM, 0.0f, 1.0f);
@@ -807,6 +830,7 @@ void handleState() {
   j += ",\"lidarRevs\":" + String(lidar.revs);
   j += ",\"mapFree\":" + String(gmap.freeCells()) + ",\"mapCleaned\":" + String(gmap.cleanedCells());
   j += ",\"mapCoverage\":" + String(gmap.coverage()) + ",\"mapFixes\":" + String(mapFixes);
+  j += ",\"cloudOk\":" + String(cloudOk) + ",\"cloudFail\":" + String(cloudFail) + ",\"cloudCode\":" + String(cloudCode);
   j += ",\"lidarBytes\":" + String(lidarBytes) + ",\"lidarBaud\":" + String(lidarBaud);
   j += ",\"lidarRaw\":\"";
   for (int i = 0; i < 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", lidarRaw[(lidarRawI + i) & 31]); j += h; }
@@ -836,7 +860,7 @@ void handleState() {
   j += ",\"scan\":[";
   for (int i = 0; i < LIDAR_SECTORS; i++) { if (i) j += ','; j += String(lidar.sector[i]); }
   j += "]}";
-  sendJson(j);
+  return j;
 }
 
 void handleScan() {
@@ -850,7 +874,7 @@ void handleScan() {
 // rather than folded into /state: 4800 cells is far too much to ship twice a second
 // alongside telemetry, and the map changes much more slowly than the pose does.
 //   '.' never seen   '-' floor   '*' floor already cleaned   '#' wall
-void handleMap() {
+String mapJson() {
   String j;
   j.reserve(GRID_W * GRID_H + 256);
   j = "{\"w\":" + String(GRID_W) + ",\"h\":" + String(GRID_H) +
@@ -873,7 +897,7 @@ void handleMap() {
     j += ch;
   }
   j += "\"}";
-  sendJson(j);
+  return j;
 }
 
 void handleCmd() {
@@ -882,9 +906,9 @@ void handleCmd() {
   sendJson("{\"ok\":true,\"cmd\":\"" + c + "\",\"status\":\"" + MODE_NAME[mode] + "\"}");
 }
 
-void handleSet() {
-  String k = server.arg("k");
-  float v = server.arg("v").toFloat();
+// Split from the route so a tuning change can arrive either from the LAN or as a
+// "set:key:value" instruction handed down on a cloud check-in.
+void applySet(const String& k, float v) {
   if (k == "brush") { brushPwm = (int)constrain(v, 0, 255); prefs.putInt("brush", brushPwm); }
   else if (k == "side") { sidePwm = (int)constrain(v, 0, 255); prefs.putInt("side", sidePwm); }
   else if (k == "cruise") cruiseMmps = constrain(v, 30, 400);   // mm/s
@@ -917,26 +941,53 @@ void handleSet() {
   // Re-apply live: the brushes now run independently of the driving mode, so
   // keying off CLEANING alone left the speed sliders doing nothing.
   if (brushOn || mode == CLEANING) brushes(true);
-  sendJson("{\"ok\":true,\"" + k + "\":" + String(v) + "}");
+}
+
+void handleSet() {
+  applySet(server.arg("k"), server.arg("v").toFloat());
+  sendJson("{\"ok\":true,\"" + server.arg("k") + "\":" + server.arg("v") + "}");
 }
 
 // GET /sched                          -> list slots + clock
 // GET /sched?i=0&en=1&h=18&m=30&d=127 -> write slot 0 (d = weekday bitmask, 0 = daily)
 // GET /sched?clear=1                  -> wipe every slot
-void handleSched() {
-  if (server.hasArg("clear")) {
+// One field out of a query string: "i=0&en=1&h=16" -> qArg(qs,"h") == "16". The
+// cloud hands schedule writes down as a query string, exactly as the LAN route
+// receives them, so both paths drive the same code below.
+static String qArg(const String& qs, const char* key) {
+  const String k = String(key) + "=";
+  int i = qs.startsWith(k) ? 0 : qs.indexOf("&" + k);
+  if (i < 0) return String("");
+  if (i) i++;
+  const int a = i + k.length();
+  const int b = qs.indexOf('&', a);
+  return b < 0 ? qs.substring(a) : qs.substring(a, b);
+}
+static bool qHas(const String& qs, const char* key) {
+  const String k = String(key) + "=";
+  return qs.startsWith(k) || qs.indexOf("&" + k) >= 0;
+}
+
+// Apply a schedule write. False only for a slot index out of range.
+bool applySchedQuery(const String& qs) {
+  if (qHas(qs, "clear")) {
     for (int i = 0; i < SCHED_MAX; i++) scheds[i] = Sched();
     saveSchedules();
-  } else if (server.hasArg("i")) {
-    const int i = server.arg("i").toInt();
-    if (i < 0 || i >= SCHED_MAX) return sendJson("{\"ok\":false,\"error\":\"slot out of range\"}");
-    scheds[i].en   = server.arg("en").toInt() ? 1 : 0;
-    scheds[i].hh   = (uint8_t)constrain(server.arg("h").toInt(), 0, 23);
-    scheds[i].mm   = (uint8_t)constrain(server.arg("m").toInt(), 0, 59);
-    scheds[i].days = (uint8_t)(server.arg("d").toInt() & 0x7F);
-    scheds[i].once = server.arg("o").toInt() ? 1 : 0;
+  } else if (qHas(qs, "i")) {
+    const int i = qArg(qs, "i").toInt();
+    if (i < 0 || i >= SCHED_MAX) return false;
+    scheds[i].en   = qArg(qs, "en").toInt() ? 1 : 0;
+    scheds[i].hh   = (uint8_t)constrain(qArg(qs, "h").toInt(), 0, 23);
+    scheds[i].mm   = (uint8_t)constrain(qArg(qs, "m").toInt(), 0, 59);
+    scheds[i].days = (uint8_t)(qArg(qs, "d").toInt() & 0x7F);
+    scheds[i].once = qArg(qs, "o").toInt() ? 1 : 0;
     saveSchedules();
   }
+  return true;
+}
+
+// Formatting only - reads no arguments, so it is safe to post on a timer.
+String schedJson() {
   String j = "{\"ok\":true,\"clock\":\"" + localClock() + "\",\"clockOk\":" +
              (clockOk ? "true" : "false") + ",\"tz\":" + String(tzMinutes) +
              ",\"nextRunMin\":" + String(minutesToNextRun()) + ",\"slots\":[";
@@ -948,7 +999,7 @@ void handleSched() {
          ",\"o\":" + String(scheds[i].once) + "}";
   }
   j += "]}";
-  sendJson(j);
+  return j;
 }
 
 void handleRoot() {
@@ -1013,6 +1064,7 @@ void setup() {
   Serial.begin(115200);
 
   prefs.begin("vac", false);
+  cloudUrl = prefs.getString("cloud", CLOUD_URL);
   escapeOnBlock = !prefs.getBool("serp", true);
   lidarFlipped = prefs.getBool("lflip", LIDAR_FLIPPED_DEFAULT);
   sidesSwapped = prefs.getBool("sswap", SIDES_SWAPPED_DEFAULT);
@@ -1106,11 +1158,67 @@ void setup() {
   server.on("/state", guarded(handleState));
   server.on("/scan", guarded(handleScan));
   server.on("/map", guarded(handleMap));
+  server.on("/cloud", guarded([]() {
+    if (server.hasArg("url")) { cloudUrl = server.arg("url"); prefs.putString("cloud", cloudUrl); }
+    sendJson("{\"ok\":true,\"url\":\"" + cloudUrl + "\",\"ok_count\":" + String(cloudOk) +
+             ",\"fail\":" + String(cloudFail) + ",\"code\":" + String(cloudCode) + "}");
+  }));
   server.on("/cmd", guarded(handleCmd));
   server.on("/set", guarded(handleSet));
   server.on("/sched", guarded(handleSched));
   server.onNotFound([] { server.send(404, "text/plain", "not found"); });
   server.begin();
+}
+
+// ------------------------------------------------------------ cloud check-in
+// The robot posts what it knows and carries out whatever comes back. This is the
+// only way a deployed app can reach a robot on a home network: the connection has
+// to start from inside. Pairing then needs no address at all, because the server
+// already knows which machines have reported in.
+// The reply is {"ok":true,"cmd":"cmd:auto"} or "cmd":null. One field is not worth a
+// JSON parser: find it and take what lies between the quotes.
+static void runCloudCommand(const String& body) {
+  const int k = body.indexOf("\"cmd\":\"");
+  if (k < 0) return;                            // null or absent: nothing queued
+  const int a = k + 7, b = body.indexOf('"', a);
+  if (b <= a) return;
+  const String c = body.substring(a, b);
+  const int i = c.indexOf(':');
+  if (i <= 0) return;
+  const String kind = c.substring(0, i), rest = c.substring(i + 1);
+  if (kind == "cmd") { applyCommand(rest); Serial.println("cloud cmd: " + rest); }
+  else if (kind == "set") {
+    const int j = rest.indexOf(':');
+    if (j > 0) { applySet(rest.substring(0, j), rest.substring(j + 1).toFloat()); Serial.println("cloud set: " + rest); }
+  } else if (kind == "sched") { applySchedQuery(rest); Serial.println("cloud sched: " + rest); }
+}
+
+void cloudCheckin() {
+  if (cloudUrl.length() < 8 || WiFi.status() != WL_CONNECTED) return;
+  static uint32_t tick = 0;
+
+  String body;
+  body.reserve(GRID_W * GRID_H + 2048);
+  body = "{\"id\":\"" MACHINE_ID "\",\"key\":\"" MACHINE_PASS "\",\"state\":";
+  body += stateJson();
+  body += ",\"sched\":" + schedJson();       // six tiny records: send every time
+  if (tick % CLOUD_MAP_EVERY == 0) body += ",\"map\":" + mapJson();
+  body += "}";
+  tick++;
+
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  tls.setInsecure();                           // no cert store on a 4 MB part
+  HTTPClient http;
+  const bool secure = cloudUrl.startsWith("https");
+  const String url = cloudUrl + "/api/device/checkin";
+  if (!(secure ? http.begin(tls, url) : http.begin(plain, url))) { cloudFail++; return; }
+  http.setTimeout(5000);
+  http.addHeader("Content-Type", "application/json");
+  cloudCode = http.POST(body);
+  if (cloudCode == 200) { cloudOk++; runCloudCommand(http.getString()); }
+  else cloudFail++;
+  http.end();
 }
 
 // ----------------------------------------------------------------------- loop
@@ -1176,6 +1284,9 @@ void loop() {
   }
 
   if (now - tNet >= 5) { tNet = now; server.handleClient(); }
+
+  static uint32_t tCloud = 0;
+  if (now - tCloud >= CLOUD_PERIOD_MS) { tCloud = now; cloudCheckin(); }
 
   // Rejoin whenever the hotspot drops, restarts or changes band — no power cycle.
   // The app finds the robot again by Machine ID even if the IP changed.

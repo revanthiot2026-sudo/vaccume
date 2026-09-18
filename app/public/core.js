@@ -139,7 +139,10 @@ export async function tune(k, v) {
 /* ------------------------------------------------------------ robot pairing */
 // Saved by the Connect Robot screen into the user's settings doc (owner-only per
 // firestore.rules). The Node server turns these headers into the robot's login.
-export const paired = () => !!(S.settings.robotUrl && S.settings.machineId && S.settings.machineKey);
+// A robot that checks in to the server has no address here at all, so an ID and a
+// password are the whole pairing. robotUrl survives only for a robot on old firmware
+// being reached across the LAN.
+export const paired = () => !!(S.settings.machineId && S.settings.machineKey);
 const robotHeaders = () => ({
   'x-robot-url': S.settings.robotUrl || '',
   'x-robot-id': S.settings.machineId || '',
@@ -170,8 +173,11 @@ export async function unpairRobot() {
 }
 
 // Hotspots and routers hand out new IPs; look for the same machine ID again.
+// Only meaningful for a LAN robot whose DHCP lease moved; one that checks in to the
+// server is found by ID every time and has no address to go stale.
 async function rediscover() {
   const { machineId: id, machineKey: key, robotUrl: old } = S.settings;
+  if (!old) return;
   const r = await pairCall({ id, key });
   if (r.ok && r.url !== old) {
     S.settings.robotUrl = r.url;
