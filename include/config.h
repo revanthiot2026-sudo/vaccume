@@ -89,7 +89,12 @@
 #define LINE_SENSORS_FITTED  1
 #define LINE_STABLE_READS    3     // 3 x 50 ms of agreement before a cliff is believed
 #define AVOID_STREAK_MAX     6     // consecutive avoids before declaring itself stuck
-#define RELAY_ACTIVE_LOW     1     // most 1-channel relay boards are active LOW
+// Which level closes the relay. Most 1-channel boards are active LOW, but plenty of
+// them are not, and getting this backwards is invisible in software: the firmware
+// says "off" while the coil is energised, so the vacuum runs permanently. Live-
+// changeable with /set?k=vaclow&v=0|1 - if the relay is on when the app says off,
+// flip it. 0 = HIGH closes the relay, 1 = LOW closes it.
+#define RELAY_ACTIVE_LOW     0
 // Suction only runs while the wheels do - a robot standing still picks nothing up,
 // and the vacuum motor is the biggest single draw on the pack. This is how long it
 // keeps running after the wheels stop: long enough to ride through the brief pauses

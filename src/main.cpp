@@ -71,6 +71,7 @@ uint16_t distL = 0, distR = 0;
 bool lineL = false, lineR = false;
 bool vacuumOn = false;        // the relay is energised right now
 bool vacuumWanted = false;    // ... and the run asked for suction at all
+bool vacActiveLow = RELAY_ACTIVE_LOW;   // which level closes this particular board
 bool brushOn = false;      // brushes/vacuum run independently of the wheels
 String manualDir = "stop";
 
@@ -205,11 +206,20 @@ void brushRamp() {
   if (brushNowB != brushTgtB) { brushNowB += constrain(brushTgtB - brushNowB, -STEP, STEP); ledcWrite(PIN_ENB, brushNowB); }
 }
 
-// The relay itself. Active-low boards: LOW energises the coil.
+// The relay itself.
 static void vacuumRelay(bool on) {
   if (on == vacuumOn) return;                 // never re-drive a relay needlessly
   vacuumOn = on;
-  digitalWrite(PIN_VAC_RELAY, (RELAY_ACTIVE_LOW ? !on : on) ? HIGH : LOW);
+  digitalWrite(PIN_VAC_RELAY, (vacActiveLow ? !on : on) ? HIGH : LOW);
+}
+
+// Drive the pin to the de-energised level for the CURRENT polarity. Used when the
+// polarity setting changes, so the relay follows immediately instead of staying
+// stuck in whatever state the old setting left it in.
+static void vacuumReassert() {
+  const bool on = vacuumOn;
+  vacuumOn = !on;                             // force vacuumRelay past its no-op guard
+  vacuumRelay(on);
 }
 
 // Asking for suction. Whether the relay actually closes is decided by
@@ -838,6 +848,8 @@ String stateJson() {
   j += ",\"lineL\":" + String(lineL ? 1 : 0) + ",\"lineR\":" + String(lineR ? 1 : 0);
   j += ",\"vacuum\":" + String(vacuumOn ? "true" : "false");
   j += ",\"vacuumWanted\":" + String(vacuumWanted ? "true" : "false");
+  j += ",\"vacActiveLow\":" + String(vacActiveLow ? "true" : "false");
+  j += ",\"vacPinLevel\":" + String(digitalRead(PIN_VAC_RELAY));
   j += ",\"brushOn\":" + String(brushOn ? "true" : "false");
   j += ",\"lidarPackets\":" + String(lidar.packets) + ",\"lidarBad\":" + String(lidar.bad);
   // Raw step counters: if one wheel doesn't turn while its counter climbs, the
@@ -964,6 +976,7 @@ void applySet(const String& k, float v) {
   else if (k == "invl") setInvert(true, v != 0);
   else if (k == "invr") setInvert(false, v != 0);
   else if (k == "line") { lineOn = v != 0; prefs.putBool("line", lineOn); if (!lineOn) faultText = ""; }
+  else if (k == "vaclow") { vacActiveLow = v != 0; prefs.putBool("vaclow", vacActiveLow); vacuumReassert(); }
   else if (k == "vac") { vacWithStart = v != 0; prefs.putBool("vac", vacWithStart); if (brushOn) vacuum(vacWithStart); }
   else if (k == "avoid") { avoidOn = v != 0; prefs.putBool("avoid", avoidOn); avoidUntil = 0; avoidStreak = 0; faultText = ""; }
   else if (k == "linelow") { lineActiveLow = v != 0; prefs.putBool("linelow", lineActiveLow); lineCntL = lineCntR = 0; faultText = ""; }
@@ -1105,6 +1118,7 @@ void setup() {
   lineActiveLow = prefs.getBool("linelow", LINE_ACTIVE_LOW);
   avoidOn = prefs.getBool("avoid", true);
   vacWithStart = prefs.getBool("vac", true);
+  vacActiveLow = prefs.getBool("vaclow", RELAY_ACTIVE_LOW);
   loadSchedules();
   brushPwm = prefs.getInt("brush", BRUSH_PWM);
   sidePwm = prefs.getInt("side", SIDE_BRUSH_PWM);
