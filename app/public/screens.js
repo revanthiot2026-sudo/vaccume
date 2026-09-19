@@ -498,10 +498,14 @@ function start(el) {
     <div id="m" class="hint"></div>
     <div class="row" style="justify-content:center;gap:8px;margin-top:6px">
       <button class="btn ghost" data-sw="brush:${on ? 'off' : 'on'}" style="padding:6px 12px;font-size:12px">Brush motors ${on ? 'OFF' : 'ON'} only</button>
-      <button class="btn ghost" data-sw="vac:${S.robot.vacuum ? 'off' : 'on'}" style="padding:6px 12px;font-size:12px">Vacuum ${S.robot.vacuum ? 'OFF' : 'ON'} only</button>
+      <button class="btn ghost" data-sw="vac:${S.robot.vacuumWanted ? 'off' : 'on'}" style="padding:6px 12px;font-size:12px">Vacuum ${S.robot.vacuumWanted ? 'OFF' : 'ON'} only</button>
     </div>
     <p class="hint" style="max-width:460px">Test one load at a time while driving on the floor to find which one upsets the wheels.
-      Brushes: <b>${on ? 'ON' : 'off'}</b> · Vacuum relay: <b>${S.robot.vacuum ? 'ON' : 'off'}</b></p>
+      Brushes: <b>${on ? 'ON' : 'off'}</b> · Suction: <b>${S.robot.vacuumWanted
+        ? (S.robot.vacuum ? 'ON' : 'armed — waiting for the wheels')
+        : 'off'}</b>
+      <span class="hint">Suction only runs while the robot is moving: parked, it picks nothing up and
+      the vacuum motor is the biggest single draw on the battery.</span></p>
     <p class="hint" style="max-width:460px;margin-top:18px">Want it to drive itself instead, dodging obstacles?
       <button class="btn ghost" id="auto" style="padding:4px 10px;font-size:12px">AUTO CLEAN</button></p>
     <a href="#dashboard" class="hint">Cancel</a></div>`;

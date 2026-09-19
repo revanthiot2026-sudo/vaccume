@@ -69,7 +69,8 @@ float areaM2 = 0;
 uint32_t runStartMs = 0, elapsedS = 0;
 uint16_t distL = 0, distR = 0;
 bool lineL = false, lineR = false;
-bool vacuumOn = false;
+bool vacuumOn = false;        // the relay is energised right now
+bool vacuumWanted = false;    // ... and the run asked for suction at all
 bool brushOn = false;      // brushes/vacuum run independently of the wheels
 String manualDir = "stop";
 
@@ -204,10 +205,32 @@ void brushRamp() {
   if (brushNowB != brushTgtB) { brushNowB += constrain(brushTgtB - brushNowB, -STEP, STEP); ledcWrite(PIN_ENB, brushNowB); }
 }
 
-void vacuum(bool on) {
+// The relay itself. Active-low boards: LOW energises the coil.
+static void vacuumRelay(bool on) {
+  if (on == vacuumOn) return;                 // never re-drive a relay needlessly
   vacuumOn = on;
-  // Active-low boards: LOW energises the coil.
   digitalWrite(PIN_VAC_RELAY, (RELAY_ACTIVE_LOW ? !on : on) ? HIGH : LOW);
+}
+
+// Asking for suction. Whether the relay actually closes is decided by
+// vacuumFollowWheels() - switching it off here is immediate, switching it on only
+// arms it.
+void vacuum(bool on) {
+  vacuumWanted = on;
+  if (!on) vacuumRelay(false);
+}
+
+// Suction follows the wheels. It used to be energised for the whole run: the motor
+// roared away while the robot sat parked, docked, or stuck, flattening the battery
+// and picking up nothing. VAC_HOLD_MS rides through the brief stops inside a lane
+// change so the relay is not cycled dozens of times a minute.
+void vacuumFollowWheels() {
+  static uint32_t stillSince = 0;
+  const bool moving = (left && left->isRunning()) || (right && right->isRunning());
+  if (moving) stillSince = 0;
+  else if (!stillSince) stillSince = millis();
+  const bool settling = stillSince && (millis() - stillSince) < VAC_HOLD_MS;
+  vacuumRelay(vacuumWanted && (moving || settling));
 }
 
 // Wheel speed in mm/s -> step pulses per second.
@@ -814,6 +837,7 @@ String stateJson() {
   j += ",\"tofL\":" + String(distL) + ",\"tofR\":" + String(distR);
   j += ",\"lineL\":" + String(lineL ? 1 : 0) + ",\"lineR\":" + String(lineR ? 1 : 0);
   j += ",\"vacuum\":" + String(vacuumOn ? "true" : "false");
+  j += ",\"vacuumWanted\":" + String(vacuumWanted ? "true" : "false");
   j += ",\"brushOn\":" + String(brushOn ? "true" : "false");
   j += ",\"lidarPackets\":" + String(lidar.packets) + ",\"lidarBad\":" + String(lidar.bad);
   // Raw step counters: if one wheel doesn't turn while its counter climbs, the
@@ -1278,6 +1302,7 @@ void loop() {
     tBehave = now;
     brushRamp();
     stepperPower();
+    vacuumFollowWheels();
     switch (mode) {
       case CLEANING:  autoStep(); break;
       case RETURNING: returningStep(); break;

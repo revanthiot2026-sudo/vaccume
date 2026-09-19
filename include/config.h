@@ -90,6 +90,11 @@
 #define LINE_STABLE_READS    3     // 3 x 50 ms of agreement before a cliff is believed
 #define AVOID_STREAK_MAX     6     // consecutive avoids before declaring itself stuck
 #define RELAY_ACTIVE_LOW     1     // most 1-channel relay boards are active LOW
+// Suction only runs while the wheels do - a robot standing still picks nothing up,
+// and the vacuum motor is the biggest single draw on the pack. This is how long it
+// keeps running after the wheels stop: long enough to ride through the brief pauses
+// in a lane change without the relay chattering, which is what wears one out.
+#define VAC_HOLD_MS       1500
 
 // Brush power, 0-255. Kept modest on purpose: the BO motors share the battery with
 // the stepper drivers, so every amp they take is torque the wheels lose. Raise it

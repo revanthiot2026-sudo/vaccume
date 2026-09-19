@@ -358,7 +358,7 @@ async function pollRobot() {
       status: t.status, nav: t.nav || '', battery: clamp(t.battery), progress: clamp(t.progress),
       elapsed: Math.round(t.elapsed || 0), area: +(t.area || 0).toFixed(1), x, y, room,
       heading: t.heading, voltage: t.voltage, tofL: t.tofL, tofR: t.tofR,
-      lineL: t.lineL, lineR: t.lineR, vacuum: t.vacuum, scan: t.scan || [],
+      lineL: t.lineL, lineR: t.lineR, vacuum: t.vacuum, vacuumWanted: !!t.vacuumWanted, scan: t.scan || [],
       sensors: t.sensors || 'OK', fault: t.fault || '', mcu: 'Online',
       wifi: t.ssid ? 'Connected' : 'Disconnected', rssi: t.rssi, ip: t.ip,
       fw: t.fw, uptime: t.uptime, heap: t.heap,
