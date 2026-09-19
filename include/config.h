@@ -11,7 +11,8 @@
 #define PIN_IN1         19
 #define PIN_IN2         32
 #define PIN_IN3         33
-#define PIN_IN4         23
+#define PIN_IN4         -1   // freed for the vacuum relay, see PIN_VAC_RELAY below.
+                             // Tie the L298N's IN4 to GND: it was only ever LOW.
 #define PIN_ENB          5   // L298N channel B enable (PWM) — side brush
 
 #define PIN_I2C_SDA     21
@@ -22,7 +23,14 @@
 #define PIN_LINE_L      34   // input-only pins: no internal pull-up, sensor must drive them
 #define PIN_LINE_R      35
 
-#define PIN_VAC_RELAY    2   // strapping pin — see note in README before powering up
+// Was GPIO2. That is a strapping pin: it must be LOW or floating to enter the
+// bootloader, and a relay board's pulled-up IN line held it high - which is why
+// flashing failed whenever everything was plugged in. NOT GPIO12 either: that is
+// MTDI, read at reset to pick the flash voltage, and a pull-up there stops the chip
+// reading its own flash at all. GPIO23 is neither, and was doing nothing: it drove
+// the L298N's IN4, which the firmware only ever wrote LOW.
+//   -> tie the L298N's IN4 pin to GND on the motor board, and put the relay here.
+#define PIN_VAC_RELAY   23
 #define PIN_LIDAR_RX    15   // YDLIDAR X2 TX -> ESP32 GPIO15 (UART2 RX, TX unused)
 
 // Both A4988 EN pins tied together -> this GPIO. The driver output stage is switched

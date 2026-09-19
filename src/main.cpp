@@ -177,7 +177,9 @@ void brushes(bool on) {
   digitalWrite(PIN_IN1, on ? HIGH : LOW);
   digitalWrite(PIN_IN2, LOW);
   digitalWrite(PIN_IN3, on ? HIGH : LOW);
+#if PIN_IN4 >= 0
   digitalWrite(PIN_IN4, LOW);
+#endif
   const bool wasOff = (brushTgtA == 0 && brushTgtB == 0);
   brushTgtA = on ? brushPwm : 0;
   brushTgtB = on ? sidePwm : 0;
@@ -1132,11 +1134,21 @@ void setup() {
   sidePwm = prefs.getInt("side", SIDE_BRUSH_PWM);
   Serial.printf("Motor direction: left %s, right %s\n", invL ? "inverted" : "normal", invR ? "inverted" : "normal");
 
+  // Drive the relay pin to its de-energised level immediately. On a strapping pin
+  // the sooner this happens the better: the pad is an input until now, held by
+  // whatever the relay board does to it.
+  // De-energise as early as possible: until this runs the pad is an input, held at
+  // whatever the relay board does to it.
   pinMode(PIN_VAC_RELAY, OUTPUT);
-  vacuum(false);                       // de-energise before anything else spins up
+  vacuumWanted = false;
+  vacuumOn = true;                     // force the driver past its no-op guard
+  vacuumRelay(false);
 
   pinMode(PIN_IN1, OUTPUT); pinMode(PIN_IN2, OUTPUT);
-  pinMode(PIN_IN3, OUTPUT); pinMode(PIN_IN4, OUTPUT);
+  pinMode(PIN_IN3, OUTPUT);
+#if PIN_IN4 >= 0
+  pinMode(PIN_IN4, OUTPUT);
+#endif
   if (!ledcAttach(PIN_ENA, PWM_HZ, PWM_BITS) || !ledcAttach(PIN_ENB, PWM_HZ, PWM_BITS))
     faultText = "LEDC attach failed";
   brushes(false);
