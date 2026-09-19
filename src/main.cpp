@@ -72,6 +72,7 @@ bool lineL = false, lineR = false;
 bool vacuumOn = false;        // the relay is energised right now
 bool vacuumWanted = false;    // ... and the run asked for suction at all
 bool vacActiveLow = RELAY_ACTIVE_LOW;   // which level closes this particular board
+uint32_t vacTestUntil = 0;              // relay pin square-wave test, see test:vac
 bool brushOn = false;      // brushes/vacuum run independently of the wheels
 String manualDir = "stop";
 
@@ -697,6 +698,13 @@ void applyCommand(const String& c) {
     brushes(true);
     brushTestUntil = millis() + 4000;
     navText = "Brush test (4 s)";
+  } else if (c == "test:vac") {
+    // Square wave on the relay pin, bypassing every bit of vacuum logic. Watch the
+    // relay (and the board's own LED) against this: if it does not follow, the pin
+    // is not the problem and the fault is downstream in the relay module.
+    mode = IDLE; halt();
+    vacTestUntil = millis() + 12000;
+    navText = "Relay pin test: 2 s HIGH, 2 s LOW, 3 times";
   } else if (c == "reset") {
     poseX = poseY = poseTh = 0; areaM2 = 0; travelledMm = 0; lidar.clear();
     gmap.clear(); mapFixes = 0;
@@ -1316,7 +1324,17 @@ void loop() {
     tBehave = now;
     brushRamp();
     stepperPower();
-    vacuumFollowWheels();
+    if (vacTestUntil) {
+      // Drive the pad directly. No polarity, no gating - just a level you can watch.
+      if (millis() < vacTestUntil) {
+        digitalWrite(PIN_VAC_RELAY, ((vacTestUntil - millis()) / 2000) % 2 ? HIGH : LOW);
+      } else {
+        vacTestUntil = 0;
+        vacuumOn = !vacuumOn;               // force the driver to re-assert
+        vacuumRelay(!vacuumOn);
+        navText = "Idle";
+      }
+    } else vacuumFollowWheels();
     switch (mode) {
       case CLEANING:  autoStep(); break;
       case RETURNING: returningStep(); break;
