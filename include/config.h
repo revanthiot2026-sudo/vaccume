@@ -102,7 +102,10 @@
 // says "off" while the coil is energised, so the vacuum runs permanently. Live-
 // changeable with /set?k=vaclow&v=0|1 - if the relay is on when the app says off,
 // flip it. 0 = HIGH closes the relay, 1 = LOW closes it.
-#define RELAY_ACTIVE_LOW     0
+// 1 is also the safe boot state for the common opto board: it parks the pin HIGH,
+// which is de-energised. Setting this to 0 on such a board energises the relay the
+// moment the robot powers up and releases it only while driving - backwards.
+#define RELAY_ACTIVE_LOW     1
 // Suction only runs while the wheels do - a robot standing still picks nothing up,
 // and the vacuum motor is the biggest single draw on the pack. This is how long it
 // keeps running after the wheels stop: long enough to ride through the brief pauses
