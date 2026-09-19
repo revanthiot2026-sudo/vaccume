@@ -34,7 +34,52 @@ class YDLidar {
   // instead of a sign change scattered through the planner. Must be a multiple of 5.
   int16_t frontDeg = 0;
 
+  // Sectors that look out at the robot's own body. A LiDAR bolted to a chassis sees
+  // parts of that chassis - here the dust canister sitting behind it - at a fixed
+  // bearing and a fixed range on every single revolution. Left in, that is a
+  // permanent obstacle the planner steers around and can never escape, and a wall
+  // the map draws through the middle of the room. minRange only hides what is nearer
+  // than the mounting posts; this hides a whole bearing.
+  uint8_t maskedSector[LIDAR_SECTORS] = {0};   // 1 = drop every return here
+
   YDLidar() { clear(); }
+
+  void clearMask() { memset(maskedSector, 0, sizeof maskedSector); }
+  int maskedCount() const {
+    int n = 0;
+    for (int i = 0; i < LIDAR_SECTORS; i++) if (maskedSector[i]) n++;
+    return n;
+  }
+
+  // --- learning the mask ---------------------------------------------------
+  // Call beginMask(), let a few seconds of revolutions go by, then endMask(). The
+  // robot's own body is the thing that returns a SHORT range in the SAME sector on
+  // every revolution without that range ever moving. Real obstacles come and go, and
+  // their range changes as the robot does - even a wall it is parked against drifts
+  // by more than a few millimetres across a hundred sweeps.
+  void beginMask() {
+    calRevs_ = 0;
+    for (int i = 0; i < LIDAR_SECTORS; i++) { calSeen_[i] = 0; calMin_[i] = 0xFFFF; calMax_[i] = 0; }
+    calibrating_ = true;
+  }
+
+  // Returns how many sectors were masked. `maxMm` is how far out the robot's own
+  // body can possibly be; `spread` how much the range may wander and still count as
+  // fixed; `pct` how many revolutions it has to appear in.
+  int endMask(uint16_t maxMm = 350, uint16_t spread = 40, uint8_t pct = 80) {
+    calibrating_ = false;
+    if (calRevs_ < 5) return -1;                       // not enough to judge
+    int n = 0;
+    for (int i = 0; i < LIDAR_SECTORS; i++) {
+      if ((uint32_t)calSeen_[i] * 100 < (uint32_t)calRevs_ * pct) continue;  // intermittent
+      if (calMax_[i] > maxMm) continue;                                      // too far away
+      if (calMax_[i] - calMin_[i] > spread) continue;                        // it moves
+      maskedSector[i] = 1;
+      n++;
+    }
+    return n;
+  }
+  uint16_t calRevs() const { return calRevs_; }
   void clear() {
     for (int i = 0; i < LIDAR_SECTORS; i++) sector[i] = acc_[i] = LIDAR_NO_ECHO;
   }
@@ -115,6 +160,10 @@ class YDLidar {
   // this becomes `sector` and is cleared, so anything that moved away is forgotten
   // within two revolutions instead of haunting the map forever.
   uint16_t acc_[LIDAR_SECTORS];
+  // Mask calibration, only touched between beginMask() and endMask().
+  bool calibrating_ = false;
+  uint16_t calRevs_ = 0;
+  uint16_t calSeen_[LIDAR_SECTORS], calMin_[LIDAR_SECTORS], calMax_[LIDAR_SECTORS];
 
   static uint16_t rd16(const uint8_t* p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
 
@@ -133,6 +182,16 @@ class YDLidar {
 
     if (buf_[2] & 0x01) {                 // CT bit0: first packet of a new revolution
       memcpy(sector, acc_, sizeof sector);
+      if (calibrating_) {
+        calRevs_++;
+        for (int i = 0; i < LIDAR_SECTORS; i++) {
+          const uint16_t v = sector[i];
+          if (!v) continue;
+          calSeen_[i]++;
+          if (v < calMin_[i]) calMin_[i] = v;
+          if (v > calMax_[i]) calMax_[i] = v;
+        }
+      }
       for (int i = 0; i < LIDAR_SECTORS; i++) acc_[i] = LIDAR_NO_ECHO;
       revs++;
     }
@@ -152,6 +211,7 @@ class YDLidar {
       while (a >= 360.0f) a -= 360.0f;
       while (a < 0.0f) a += 360.0f;
       const int s = (int)(a / 5.0f) % LIDAR_SECTORS;
+      if (maskedSector[s]) continue;      // the robot's own body: never an obstacle
       // Nearest wins, in both the live map and the revolution being collected.
       if (sector[s] == LIDAR_NO_ECHO || mm < sector[s]) sector[s] = mm;
       if (acc_[s] == LIDAR_NO_ECHO || mm < acc_[s]) acc_[s] = mm;

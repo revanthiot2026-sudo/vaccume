@@ -8,6 +8,7 @@
 //   GET /scan           72 x 5-degree LiDAR sectors, mm
 //   GET /map            the occupancy + coverage grid the robot has built
 //   GET /cloud?url=..   where to report in to, so a deployed app can reach it
+//   cmd=cal:mask        learn which LiDAR bearings look at the robot's own body
 //   GET /cmd?c=...      start (brushes+vacuum only) | stop (everything) | auto (drive itself)
 //                       home | dock | manual:forward|backward|left|right|stop
 //   GET /set?k=..&v=..  runtime tuning: brush, side, cruise, manual, turn, accel, autostop,
@@ -73,6 +74,7 @@ bool vacuumOn = false;        // the relay is energised right now
 bool vacuumWanted = false;    // ... and the run asked for suction at all
 bool vacActiveLow = RELAY_ACTIVE_LOW;   // which level closes this particular board
 uint32_t vacTestUntil = 0;              // relay pin square-wave test, see test:vac
+uint32_t maskCalUntil = 0;              // learning which sectors are the robot itself
 bool brushOn = false;      // brushes/vacuum run independently of the wheels
 String manualDir = "stop";
 
@@ -700,6 +702,15 @@ void applyCommand(const String& c) {
     brushes(true);
     brushTestUntil = millis() + 4000;
     navText = "Brush test (4 s)";
+  } else if (c == "cal:mask") {
+    // Learn which bearings look at the robot's own body. Stand it somewhere with a
+    // bit of space, run this, and anything that returns the same short range on
+    // every revolution for the next few seconds is the chassis, not the room.
+    mode = IDLE; halt();
+    lidar.clearMask();
+    lidar.beginMask();
+    maskCalUntil = millis() + 8000;
+    navText = "Learning the robot's own outline (8 s)";
   } else if (c == "test:vac") {
     // Square wave on the relay pin, bypassing every bit of vacuum logic. Watch the
     // relay (and the board's own LED) against this: if it does not follow, the pin
@@ -717,6 +728,14 @@ void applyCommand(const String& c) {
 // The robot keeps its own copy of the schedule in flash and its own clock from
 // NTP, so a run starts on time even with the phone and laptop switched off.
 // The app is a remote control, not a dependency.
+// The mask is a property of how this robot is built, so it belongs in flash rather
+// than being relearned on every power-up.
+void saveMask() { prefs.putBytes("lmask", lidar.maskedSector, LIDAR_SECTORS); }
+void loadMask() {
+  if (prefs.getBytesLength("lmask") == LIDAR_SECTORS)
+    prefs.getBytes("lmask", lidar.maskedSector, LIDAR_SECTORS);
+}
+
 void loadSchedules() {
   prefs.getBytes("sched", scheds, sizeof(scheds));
   tzMinutes = prefs.getInt("tz", TZ_MINUTES);
@@ -884,6 +903,7 @@ String stateJson() {
   j += ",\"mapCoverage\":" + String(gmap.coverage()) + ",\"mapFixes\":" + String(mapFixes);
   j += ",\"cloudOk\":" + String(cloudOk) + ",\"cloudFail\":" + String(cloudFail) + ",\"cloudCode\":" + String(cloudCode);
   j += ",\"lidarBytes\":" + String(lidarBytes) + ",\"lidarBaud\":" + String(lidarBaud);
+  j += ",\"lidarMasked\":" + String(lidar.maskedCount());
   j += ",\"lidarRaw\":\"";
   for (int i = 0; i < 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", lidarRaw[(lidarRawI + i) & 31]); j += h; }
   j += "\"";
@@ -986,6 +1006,7 @@ void applySet(const String& k, float v) {
   else if (k == "invl") setInvert(true, v != 0);
   else if (k == "invr") setInvert(false, v != 0);
   else if (k == "line") { lineOn = v != 0; prefs.putBool("line", lineOn); if (!lineOn) faultText = ""; }
+  else if (k == "maskclear") { lidar.clearMask(); saveMask(); }
   else if (k == "vaclow") { vacActiveLow = v != 0; prefs.putBool("vaclow", vacActiveLow); vacuumReassert(); }
   else if (k == "vac") { vacWithStart = v != 0; prefs.putBool("vac", vacWithStart); if (brushOn) vacuum(vacWithStart); }
   else if (k == "avoid") { avoidOn = v != 0; prefs.putBool("avoid", avoidOn); avoidUntil = 0; avoidStreak = 0; faultText = ""; }
@@ -1130,6 +1151,7 @@ void setup() {
   vacWithStart = prefs.getBool("vac", true);
   vacActiveLow = prefs.getBool("vaclow", RELAY_ACTIVE_LOW);
   loadSchedules();
+  loadMask();
   brushPwm = prefs.getInt("brush", BRUSH_PWM);
   sidePwm = prefs.getInt("side", SIDE_BRUSH_PWM);
   Serial.printf("Motor direction: left %s, right %s\n", invL ? "inverted" : "normal", invR ? "inverted" : "normal");
@@ -1381,6 +1403,17 @@ void loop() {
     }
     checkSchedule();
     if (mode == CLEANING) elapsedS = (now - runStartMs) / 1000;
+  }
+
+  if (maskCalUntil && millis() > maskCalUntil) {
+    maskCalUntil = 0;
+    const int n = lidar.endMask();
+    if (n < 0) { faultText = "Mask calibration saw too few LiDAR revolutions"; navText = "Idle"; }
+    else {
+      saveMask();
+      navText = "Masked " + String(n) + " sectors as the robot's own body";
+      Serial.println(navText);
+    }
   }
 
   if (brushTestUntil && millis() > brushTestUntil) {
