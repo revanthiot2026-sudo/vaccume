@@ -26,6 +26,8 @@ static float runUntilPhaseChanges(Planner& p, SensorView& s, float& heading,
   return travelled;
 }
 
+static void tick(Planner& p, const SensorView& s, float& heading, float& travelled);   // below
+
 void test_drives_straight_down_a_clear_lane(void) {
   Planner p; p.begin(0);
   SensorView s = clearAhead();
@@ -111,10 +113,87 @@ void test_it_leans_away_from_the_side_the_object_is_on(void) {
 void test_a_low_object_on_the_bumper_tof_steers_the_other_way(void) {
   Planner p; p.begin(0);
   SensorView s = clearAhead();                 // LiDAR sees nothing: object is low
-  s.tofLeftMm = 60;                            // 6 cm off the left bumper
+  s.tofLeftMm = 80;                            // inside tofAvoidMm, on the left
+  Motion m = p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_AVOID, p.phase());
+  TEST_ASSERT_TRUE(m.l > 0 && m.r < 0);        // turning right on the spot
+}
+
+// LiDAR silent and one ToF down - as on the robot at times: the one that works still
+// turns it away, immediately, instead of it driving on into the object.
+void test_one_tof_alone_turns_it_away_at_once(void) {
+  Planner p; p.begin(0);
+  SensorView s = clearAhead();
+  s.frontMm = 0;
+  s.tofRightMm = 0;
+  s.tofLeftMm = 90;
+  Motion m = p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_AVOID, p.phase());
+  TEST_ASSERT_TRUE(m.l > 0 && m.r < 0);
+}
+
+// Wall or big object: both forward ToFs see it. Turning on the spot cannot clear it -
+// back off, then turn round.
+void test_both_tofs_seeing_a_wall_backs_off_for_a_u_turn(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  s.frontMm = 0;
+  s.tofLeftMm = 80; s.tofRightMm = 90;
+  p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_BACKUP, p.phase());
+}
+
+// Further off than tofAvoidMm the ToFs do nothing: straight on, no early swerving.
+void test_tof_beyond_the_trigger_distance_keeps_it_straight(void) {
+  Planner p; p.begin(0);
+  SensorView s = clearAhead();
+  s.tofRightMm = 300;
   Motion m = p.step(s, 0, 0);
   TEST_ASSERT_EQUAL(PH_LANE, p.phase());
-  TEST_ASSERT_TRUE(m.l > m.r);                 // swings right, keeps driving
+  TEST_ASSERT_EQUAL_FLOAT(m.l, m.r);
+}
+
+// The whole manoeuvre: object on the right -> turn left until that sensor is clear and
+// a little past, then drive straight on the new heading.
+void test_avoid_turns_until_clear_then_follows_the_new_heading(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  float heading = 0, travelled = 0;
+  s.tofRightMm = 80;
+  p.step(s, heading, travelled);
+  TEST_ASSERT_EQUAL(PH_AVOID, p.phase());
+  for (int i = 0; i < 400 && p.phase() == PH_AVOID; i++) {
+    if (heading > 0.2f) s.tofRightMm = 8190;     // turned off it: sensor clears
+    tick(p, s, heading, travelled);
+  }
+  TEST_ASSERT_EQUAL(PH_LANE, p.phase());
+  TEST_ASSERT_TRUE(heading > 0.3f);              // turned LEFT, away from it
+  const float h = heading;
+  Motion m = p.step(s, heading, travelled);
+  TEST_ASSERT_TRUE(m.l > 0 && m.r > 0);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, m.l, m.r);     // straight on the new heading, not back
+  TEST_ASSERT_EQUAL_FLOAT(h, heading);
+}
+
+// A wall on the LiDAR with an opening off to the left: back off, turn to the opening
+// and follow it (not a blind U-turn).
+void test_lidar_wall_backs_off_then_follows_the_open_gap(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  float heading = 0, travelled = 0;
+  s.frontMm = 200; s.frontBlocked = 9;           // wall across the front
+  travelled = runUntilPhaseChanges(p, s, heading, travelled);
+  TEST_ASSERT_EQUAL(PH_BACKUP, p.phase());
+  s.bestGapMm = 3000; s.bestGapDeg = 90;         // open to the left
+  travelled = runUntilPhaseChanges(p, s, heading, travelled);
+  TEST_ASSERT_EQUAL(PH_ESCAPE, p.phase());
+  s.frontMm = 3000; s.frontBlocked = 0; s.bestGapDeg = 0;
+  travelled = runUntilPhaseChanges(p, s, heading, travelled);
+  TEST_ASSERT_EQUAL(PH_LANE, p.phase());
+  TEST_ASSERT_FLOAT_WITHIN(0.2f, PLANNER_PI / 2, heading);   // now heading into the gap
 }
 
 void test_the_closer_it_gets_the_harder_it_leans(void) {
@@ -292,12 +371,13 @@ void test_boxed_in_gives_up_instead_of_grinding(void) {
 void test_hugs_away_from_a_near_wall(void) {
   Planner p; p.begin(0);
   SensorView s = clearAhead();
-  s.tofLeftMm = 60;                                // wall close on the left
+  s.tofLeftMm = 80;                                // close on the left
   Motion m = p.step(s, 0, 0);
-  TEST_ASSERT_TRUE(m.l > m.r);                     // veers right, away from it
+  TEST_ASSERT_TRUE(m.l > m.r);                     // turns right, away from it
+  Planner q; q.begin(0);
   s = clearAhead();
-  s.tofRightMm = 60;
-  m = p.step(s, 0, 0);
+  s.tofRightMm = 80;
+  m = q.step(s, 0, 0);
   TEST_ASSERT_TRUE(m.r > m.l);
 }
 
@@ -313,17 +393,82 @@ void test_tof_alone_still_governs_when_lidar_is_silent(void) {
   Planner p; p.begin(0);
   SensorView s = clearAhead();
   s.frontMm = 0;                                   // LiDAR sending nothing at all
-  s.tofLeftMm = 150;                               // but the ToF sees a leg
+  s.tofLeftMm = 90;                                // but the ToF sees a leg
   Motion m = p.step(s, 0, 0);
-  TEST_ASSERT_EQUAL(PH_LANE, p.phase());           // room to go round it
-  TEST_ASSERT_TRUE(m.l > 0 && m.r > 0);
-  TEST_ASSERT_TRUE(m.l > m.r);                     // leg on the left -> lean right
+  TEST_ASSERT_EQUAL(PH_AVOID, p.phase());          // turns away on the spot
+  TEST_ASSERT_TRUE(m.l > 0);
+  TEST_ASSERT_TRUE(m.l > m.r);                     // leg on the left -> turn right
 
   Planner q; q.begin(0);
   s.tofLeftMm = 90; s.tofRightMm = 90;             // pinched both sides: no way past
   m = q.step(s, 0, 0);
   TEST_ASSERT_EQUAL(PH_BACKUP, q.phase());
   TEST_ASSERT_TRUE(m.l < 0 && m.r < 0);
+}
+
+// Lane mode drives the lane on the heading it started with: knocked 15 degrees off,
+// it steers back rather than carrying on in a new direction.
+void test_lane_mode_steers_back_onto_the_lane_heading(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  Motion m = p.step(s, 0.26f, 0);              // drifted ~15 deg left
+  TEST_ASSERT_EQUAL(PH_LANE, p.phase());
+  TEST_ASSERT_TRUE(m.l > m.r);                  // so it turns right, back onto the lane
+  m = p.step(s, -0.26f, 0);                     // drifted right
+  TEST_ASSERT_TRUE(m.r > m.l);
+  m = p.step(s, 0, 0);                          // on heading: dead straight
+  TEST_ASSERT_EQUAL_FLOAT(m.l, m.r);
+}
+
+// Lane mode: a WALL on the LiDAR ends the lane (back off -> U-turn); a narrow thing
+// like a chair leg is steered round, not U-turned from.
+void test_lane_mode_u_turns_at_a_wall_but_steers_round_a_leg(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  s.frontMm = 240; s.frontBlocked = 1;          // narrow, at stopMm
+  s.bestGapMm = 2000; s.bestGapDeg = 40;
+  Motion m = p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_LANE, p.phase());        // still cleaning
+  TEST_ASSERT_TRUE(m.r > m.l);                  // going round it, toward the gap
+
+  s.frontBlocked = 9;                           // the same range, but a wall
+  p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_BACKUP, p.phase());      // -> back off, then U-turn
+}
+
+// One ToF: a real turn to the free side (the inner wheel reverses when close).
+void test_one_tof_turns_to_the_free_side(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  s.tofRightMm = 90;                            // object on the right
+  Motion m = p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_AVOID, p.phase());
+  TEST_ASSERT_TRUE(m.r > 0 && m.l < 0);         // pivoting left, away from it
+
+  Planner q; q.begin(0);
+  q.cfg.escapeOnBlock = false;
+  s = clearAhead();
+  s.tofLeftMm = 90;                             // object on the left
+  m = q.step(s, 0, 0);
+  TEST_ASSERT_TRUE(m.l > 0 && m.r < 0);         // pivoting right
+}
+
+// Both ToFs on the same thing ahead: no swerve on the approach (the two sides cancel),
+// then back off for the U-turn once it is inside stopMm.
+void test_both_tofs_approach_straight_then_u_turn(void) {
+  Planner p; p.begin(0);
+  p.cfg.escapeOnBlock = false;
+  SensorView s = clearAhead();
+  s.tofLeftMm = 350; s.tofRightMm = 350;
+  Motion m = p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_LANE, p.phase());
+  TEST_ASSERT_EQUAL_FLOAT(m.l, m.r);            // straight at it
+  s.tofLeftMm = 90; s.tofRightMm = 95;
+  p.step(s, 0, 0);
+  TEST_ASSERT_EQUAL(PH_BACKUP, p.phase());
 }
 
 static int runAll() {
@@ -334,6 +479,11 @@ static int runAll() {
   RUN_TEST(test_obstacle_ahead_is_driven_around_not_reversed_from);
   RUN_TEST(test_it_leans_away_from_the_side_the_object_is_on);
   RUN_TEST(test_a_low_object_on_the_bumper_tof_steers_the_other_way);
+  RUN_TEST(test_one_tof_alone_turns_it_away_at_once);
+  RUN_TEST(test_both_tofs_seeing_a_wall_backs_off_for_a_u_turn);
+  RUN_TEST(test_tof_beyond_the_trigger_distance_keeps_it_straight);
+  RUN_TEST(test_avoid_turns_until_clear_then_follows_the_new_heading);
+  RUN_TEST(test_lidar_wall_backs_off_then_follows_the_open_gap);
   RUN_TEST(test_the_closer_it_gets_the_harder_it_leans);
   RUN_TEST(test_backs_off_from_a_wide_object_neither_tof_can_see);
   RUN_TEST(test_a_narrow_object_at_the_same_range_is_still_driven_around);
@@ -347,6 +497,10 @@ static int runAll() {
   RUN_TEST(test_hugs_away_from_a_near_wall);
   RUN_TEST(test_stopped_when_complete);
   RUN_TEST(test_tof_alone_still_governs_when_lidar_is_silent);
+  RUN_TEST(test_lane_mode_steers_back_onto_the_lane_heading);
+  RUN_TEST(test_lane_mode_u_turns_at_a_wall_but_steers_round_a_leg);
+  RUN_TEST(test_one_tof_turns_to_the_free_side);
+  RUN_TEST(test_both_tofs_approach_straight_then_u_turn);
   return UNITY_END();
 }
 

@@ -170,42 +170,48 @@ void test_counts_how_much_of_the_forward_arc_is_blocked(void) {
 }
 
 // --- the robot's own body ------------------------------------------------
-// A masked bearing must vanish completely: not just from `sector`, but from every
-// query the planner makes, or the chassis stays an obstacle it can never escape.
-void test_a_masked_sector_reports_nothing(void) {
+// A masked bearing must drop the robot's body from every query the planner makes,
+// or the chassis stays an obstacle it can never escape - but only out to the body's
+// own range: something further out on the same bearing is still in the way.
+void test_a_masked_sector_drops_the_body_but_not_what_is_beyond_it(void) {
   YDLidar l;
   feedAll(l, frame(0.0f, 15.0f, {1000, 1200, 1400, 1600}));
   TEST_ASSERT_EQUAL_UINT16(1200, l.sector[1]);
 
   YDLidar m;
-  m.maskedSector[1] = 1;
+  m.maskMm[1] = 1300;                                     // body out to 1.3 m here
   feedAll(m, frame(0.0f, 15.0f, {1000, 1200, 1400, 1600}));
-  TEST_ASSERT_EQUAL_UINT16(LIDAR_NO_ECHO, m.sector[1]);   // dropped
+  TEST_ASSERT_EQUAL_UINT16(LIDAR_NO_ECHO, m.sector[1]);   // 1200: the body, dropped
   TEST_ASSERT_EQUAL_UINT16(1000, m.sector[0]);            // neighbours untouched
   TEST_ASSERT_EQUAL_UINT16(1400, m.sector[2]);
   TEST_ASSERT_EQUAL(1, m.maskedCount());
+
+  YDLidar f;
+  f.maskMm[1] = 200;                                      // body only out to 200 mm
+  feedAll(f, frame(0.0f, 15.0f, {1000, 1200, 1400, 1600}));
+  TEST_ASSERT_EQUAL_UINT16(1200, f.sector[1]);            // a real wall behind it: kept
 
   m.clearMask();
   TEST_ASSERT_EQUAL(0, m.maskedCount());
 }
 
 // The learner has to tell the chassis apart from the room: same sector, short, and
-// never moving, versus anything that changes as the robot does.
+// never moving, versus anything that changes as the robot spins.
 void test_mask_learns_the_fixed_short_return_and_not_the_room(void) {
   YDLidar l;
   l.beginMask();
   for (int rev = 0; rev < 20; rev++) {
-    // sector 0: the dust canister, 180 mm, rock steady every revolution
-    // sector 2: a wall at 2 m that drifts as the robot creeps along
+    // sector 0: the vacuum motor, 180 mm, rock steady every revolution
+    // sector 2: a wall at 2 m that drifts as the robot turns
     // sector 4: something close but intermittent - a passing chair leg
     feedAll(l, frame(0.0f, 25.0f,
       {180, 0, (uint16_t)(2000 + rev * 15), 0, (uint16_t)(rev % 4 ? 0 : 200), 0}, 0x01));
   }
   const int n = l.endMask();
   TEST_ASSERT_EQUAL(1, n);
-  TEST_ASSERT_EQUAL(1, l.maskedSector[0]);      // the canister
-  TEST_ASSERT_EQUAL(0, l.maskedSector[2]);      // the wall: too far, and it moves
-  TEST_ASSERT_EQUAL(0, l.maskedSector[4]);      // the chair leg: not on every sweep
+  TEST_ASSERT_EQUAL_UINT16(180 + YDLidar::MASK_MARGIN_MM, l.maskMm[0]);  // the motor
+  TEST_ASSERT_EQUAL_UINT16(0, l.maskMm[2]);     // the wall: too far, and it moves
+  TEST_ASSERT_EQUAL_UINT16(0, l.maskMm[4]);     // the chair leg: not on every sweep
 }
 
 void test_mask_refuses_to_guess_from_too_few_revolutions(void) {
@@ -226,7 +232,7 @@ void test_masking_frees_the_planner_queries_too(void) {
 
   // Masking is applied as returns arrive, so clear the stale value the way a real
   // revolution would and check the queries no longer see it.
-  l.maskedSector[0] = 1;
+  l.maskMm[0] = 240;
   l.sector[0] = LIDAR_NO_ECHO;
   TEST_ASSERT_EQUAL_UINT16(4000, l.nearest(0, 5));
   TEST_ASSERT_EQUAL(0, l.blockedCount(10, 500));
@@ -257,7 +263,7 @@ static int runAll() {
   RUN_TEST(test_revolution_drops_old_returns);
   RUN_TEST(test_min_range_masks_own_body);
   RUN_TEST(test_nose_bearing_rotates_the_whole_frame);
-  RUN_TEST(test_a_masked_sector_reports_nothing);
+  RUN_TEST(test_a_masked_sector_drops_the_body_but_not_what_is_beyond_it);
   RUN_TEST(test_mask_learns_the_fixed_short_return_and_not_the_room);
   RUN_TEST(test_mask_refuses_to_guess_from_too_few_revolutions);
   RUN_TEST(test_masking_frees_the_planner_queries_too);

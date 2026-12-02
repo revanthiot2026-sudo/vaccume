@@ -1,6 +1,7 @@
 // Login + shell + router.
-import { $, esc, cfg, ready, auth, S, seed, listen, stopListening, setOnData, setOnError } from './core.js';
+import { $, esc, cfg, ready, auth, S, seed, listen, stopListening, setOnData, setOnError, manual, startAuto, returnHome } from './core.js';
 import { SCREENS, cancelAnim } from './screens.js';
+import { supported as voiceOk, listening, toggleVoice, setVoiceHandlers, parseCommand } from './voice.js';
 import {
   onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
   sendPasswordResetEmail, setPersistence, browserLocalPersistence, browserSessionPersistence,
@@ -142,7 +143,7 @@ function render(dataOnly = false) {
     </nav>
     <main class="main">
       <div class="top"><h2>${esc(title)}</h2>
-        <div class="meta"><span id="clock"></span><span title="notifications">🔔</span><span title="${esc(S.email || '')}">👤</span></div></div>
+        <div class="meta"><button id="mic" class="mic${listening() ? ' live' : ''}" title="${voiceOk ? 'Voice control: say forward, back, left, right, stop, start cleaning, go home' : 'Voice needs Chrome or Edge'}">🎙<span>${listening() ? 'Listening' : 'Voice'}</span></button><span id="clock"></span><span title="notifications">🔔</span><span title="${esc(S.email || '')}">👤</span></div></div>
       ${bootError ? `<div class="err" style="margin-bottom:14px">${esc(bootError)}
         <button class="btn ghost" id="signout" style="margin-left:10px;padding:4px 10px;font-size:12px">Sign out</button></div>` : ''}
       <div id="view"></div>
@@ -150,8 +151,36 @@ function render(dataOnly = false) {
   clock();
   const out = $('#signout');
   if (out) out.onclick = () => signOut(auth);
+  $('#mic').onclick = toggleVoice;
   (SCREENS[route] || SCREENS.dashboard)($('#view'));
 }
+
+/* ------------------------------------------------------------------ voice */
+// The toast lives outside #app so the 1.5 s telemetry repaints cannot wipe it.
+const toast = document.body.appendChild(document.createElement('div'));
+toast.className = 'toast';
+let toastT;
+function say(msg, kind = '') {
+  toast.textContent = msg;
+  toast.className = 'toast show ' + kind;
+  clearTimeout(toastT);
+  toastT = setTimeout(() => { toast.className = 'toast'; }, 2600);
+}
+const VOICE_RUN = {
+  clean: async () => { const r = await startAuto(); location.hash = 'cleaning'; return r; },
+  home: returnHome,
+};
+setVoiceHandlers(async (cmd, heard) => {
+  say(`🎙 "${heard}" → ${cmd}`);
+  const r = await (VOICE_RUN[cmd] || (() => manual(cmd)))();
+  if (r && r.ok === false) say(`✗ ${cmd} not delivered (${r.reason || 'robot did not answer'})`, 'bad');
+}, (state, text) => {
+  const b = document.getElementById('mic');
+  if (b) { b.classList.toggle('live', listening()); b.lastChild.textContent = listening() ? 'Listening' : 'Voice'; }
+  if (state === 'on') say('🎙 Listening — say "forward", "left", "stop"…');
+  if (state === 'error') say('✗ ' + text, 'bad');
+  if (state === 'heard' && !parseCommand(text)) say(`🎙 "${text}" — not a command`, 'bad');
+});
 
 function clock() {
   const c = document.getElementById('clock');

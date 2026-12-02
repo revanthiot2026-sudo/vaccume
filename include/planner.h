@@ -50,7 +50,8 @@ enum PlanPhase : uint8_t {
   PH_TURN_B,      // second 90 deg; now facing back down the room
   PH_ESCAPE,      // boxed in: rotate toward the widest gap
   PH_STUCK,       // give up, tell the human
-  PH_COMPLETE     // covered the target area
+  PH_COMPLETE,    // covered the target area
+  PH_AVOID        // one ToF saw something close: turning away from it on the spot
 };
 
 struct PlannerCfg {
@@ -58,7 +59,6 @@ struct PlannerCfg {
   float turnMmps = 120;
   uint16_t stopMm = 250;       // obstacle distance that ends a lane
   uint16_t cliffStopMm = 0;    // unused placeholder; cliffs are boolean
-  uint16_t sideClearMm = 120;  // closer than this on a side ToF = wall hugging
   float laneWidthMm = 220;     // how far to shift between lanes
   float backupMm = 120;        // how far to reverse after a block
   uint8_t maxEscapes = 6;      // consecutive failed lane changes before STUCK
@@ -73,10 +73,20 @@ struct PlannerCfg {
   uint16_t veerMm = 450;       // start leaning away at this range
   uint16_t minTurnMm = 120;    // inside this there is no room to steer: reverse
   float veerGain = 0.6f;       // how hard to lean. 0 = never steer, straight on
+  // ToF trigger. Closer than this on ONE ToF: turn away from it on the spot, at once,
+  // until it is clear, then drive on in the new direction. On BOTH: back off and turn
+  // round. Live-tunable (/set?k=tofavoid).
+  uint16_t tofAvoidMm = 100;
   // Sectors of the forward arc that must be blocked before the robot stops trying to
   // steer round and backs off instead. The arc is +/-30 degrees, so 13 sectors wide:
   // 1-2 is a chair leg the veer will clear, 5 is something as wide as the robot.
   uint8_t wallSectors = 5;
+  // Lanes hold the heading they started on, like a real robot vacuum's. Without it
+  // nothing pulled the robot back after a lean or a slipped step, so "straight" lanes
+  // came out as arcs and neighbouring lanes crossed or left stripes. Bias per radian
+  // of error, capped at holdMax so it corrects, not swerves.
+  float holdGain = 1.5f;
+  float holdMax = 0.5f;
 };
 
 class Planner {
@@ -127,21 +137,38 @@ class Planner {
         // (120 mm), so a wide object dead ahead - one sitting between the two ToFs,
         // where neither of them can see it - was handed to the veer steering, which
         // leaned at it all the way in and never backed off.
-        const bool tooClose  = s.frontMm && s.frontMm < cfg.minTurnMm;
-        const bool tooWide   = s.frontMm && s.frontMm < cfg.stopMm &&
-                               s.frontBlocked >= cfg.wallSectors;
-        const bool pinched   = s.tofLeftMm  && s.tofLeftMm  < cfg.minTurnMm &&
-                               s.tofRightMm && s.tofRightMm < cfg.minTurnMm;
-        const bool cornered = tooClose || tooWide || pinched;
+        //
+        // The ToFs face FORWARD on this robot and are its only eyes when the LiDAR is
+        // silent. These tests used to read the LiDAR alone (plus "both ToFs under
+        // 120 mm"), so with no LiDAR an object seen by one ToF was only leaned at, and
+        // the robot drove straight into it. Now either ToF counts as "ahead".
+        auto near = [](uint16_t d, uint16_t lim) { return d && d < lim; };
+        const bool tofL = near(s.tofLeftMm, cfg.tofAvoidMm), tofR = near(s.tofRightMm, cfg.tofAvoidMm);
+        const bool tooClose = near(s.frontMm, cfg.minTurnMm);
+        // Wide = a wall or big object: the LiDAR sees it across many sectors, or BOTH
+        // ToFs see it at once. Turning on the spot cannot clear that - back off, then
+        // head for open space (or turn round). Anything narrower on the LiDAR (a chair
+        // leg) is driven round by steerAlongLane() instead.
+        const bool tooWide  = (near(s.frontMm, cfg.stopMm) && s.frontBlocked >= cfg.wallSectors) ||
+                              (tofL && tofR);
+        const bool cornered = tooClose || tooWide;
         if (cliff || cornered) {
           blockedReason_ = cliff ? 'C' : 'F';
           enter(PH_BACKUP, travelledMm, headingRad);
           return {-cfg.turnMmps, -cfg.turnMmps};
         }
+        // ONE ToF: turn away from that side right now. Left sensor -> turn right,
+        // right sensor -> turn left.
+        if (tofL || tofR) {
+          avoidLeft_ = tofR;
+          avoidFrom_ = headingRad;
+          enter(PH_AVOID, travelledMm, headingRad);
+          return pivot(avoidLeft_);
+        }
         // A decent clear run means it is not boxed in any more, so stop counting
         // down to STUCK. Without this the escapes only ever accumulate.
         if (travelledMm - segStart_ >= cfg.laneWidthMm) escapes_ = 0;
-        return steerAlongLane(s);
+        return steerAlongLane(s, headingRad);
       }
 
       case PH_BACKUP: {
@@ -156,6 +183,15 @@ class Planner {
         }
         if (travelledMm - segStart_ >= cfg.backupMm) {
           lanes_++;
+          // The LiDAR sees an opening off to one side: pick that direction and follow
+          // it, whichever mode. (Not one roughly straight ahead - that is where the
+          // thing it just backed away from is.)
+          if (s.bestGapMm && fabsf(s.bestGapDeg) > 20.0f) {
+            if (++escapes_ >= cfg.maxEscapes) { phase_ = PH_STUCK; return {0, 0}; }
+            targetHeading_ = wrap(headingRad + s.bestGapDeg * PLANNER_PI / 180.0f);
+            enter(PH_ESCAPE, travelledMm, headingRad);
+            return turnToward(headingRad);
+          }
           if (cfg.escapeOnBlock) {
             // Reversed far enough: face open space and drive on.
             if (++escapes_ >= cfg.maxEscapes) { phase_ = PH_STUCK; return {0, 0}; }
@@ -210,6 +246,28 @@ class Planner {
         return turnToward(headingRad);
       }
 
+      case PH_AVOID: {
+        // Turning on the spot, away from what one ToF saw. Done once that sensor is
+        // clear and we have turned a little past it (~20 deg); then drive on, holding
+        // the NEW heading. Still not clear after ~120 deg: it is bigger than it looked
+        // - back off and turn round instead.
+        if (cliff) { blockedReason_ = 'C'; enter(PH_BACKUP, travelledMm, headingRad); return {-cfg.turnMmps, -cfg.turnMmps}; }
+        const uint16_t seen = avoidLeft_ ? s.tofRightMm : s.tofLeftMm;
+        const bool clear = !seen || seen > cfg.tofAvoidMm * 2;
+        const float turned = fabsf(wrap(headingRad - avoidFrom_));
+        if (clear && turned > 0.35f) {
+          targetHeading_ = headingRad;
+          enter(PH_LANE, travelledMm, headingRad);
+          return {cfg.cruiseMmps, cfg.cruiseMmps};
+        }
+        if (turned > 2.1f) {
+          blockedReason_ = 'F';
+          enter(PH_BACKUP, travelledMm, headingRad);
+          return {-cfg.turnMmps, -cfg.turnMmps};
+        }
+        return pivot(avoidLeft_);
+      }
+
       case PH_ESCAPE: {
         if (cliff) return {-cfg.turnMmps, -cfg.turnMmps};
         if (facing(headingRad)) {
@@ -232,6 +290,8 @@ class Planner {
  private:
   PlanPhase phase_ = PH_LANE;
   bool turnLeft_ = true;
+  bool avoidLeft_ = false;     // PH_AVOID: turning left (object was on the right)
+  float avoidFrom_ = 0;        // heading when the avoid turn began
   uint8_t escapes_ = 0, lanes_ = 0;
   float segStart_ = 0, targetHeading_ = 0;
   char blockedReason_ = 0;
@@ -259,6 +319,11 @@ class Planner {
     return turnLeft_ ? PLANNER_PI / 2 : -PLANNER_PI / 2;
   }
 
+  // Spin on the spot. Left = counter-clockwise: right wheel forward, left back.
+  Motion pivot(bool left) const {
+    return left ? Motion{-cfg.turnMmps, cfg.turnMmps} : Motion{cfg.turnMmps, -cfg.turnMmps};
+  }
+
   Motion turnToward(float headingRad) const {
     return headingError(headingRad) > 0 ? Motion{-cfg.turnMmps, cfg.turnMmps}
                                         : Motion{cfg.turnMmps, -cfg.turnMmps};
@@ -272,10 +337,13 @@ class Planner {
 
   // Straight down the lane while it is clear; lean past whatever is ahead as it
   // closes. bias: +1 = hard left, -1 = hard right, 0 = dead straight.
-  Motion steerAlongLane(const SensorView& s) const {
-    float bias = 0;
+  Motion steerAlongLane(const SensorView& s, float headingRad) const {
+    // Default: steer back onto the lane's heading.
+    float bias = headingError(headingRad) * cfg.holdGain;
+    bias = bias > cfg.holdMax ? cfg.holdMax : bias < -cfg.holdMax ? -cfg.holdMax : bias;
 
-    // LiDAR ahead: lean toward the widest opening it can find.
+    // LiDAR ahead (something narrow - a wall is a U-turn, see PH_LANE): lean toward
+    // the widest opening it can find.
     const float fu = urgency(s.frontMm, cfg.minTurnMm, cfg.veerMm);
     if (fu > 0) {
       float dir;
@@ -290,16 +358,8 @@ class Planner {
       bias = dir * fu;
     }
 
-    // The side ToFs see the low obstacles the LiDAR's single scan plane passes
-    // straight over, so they outvote it. The nearer side pushes the robot away:
-    // something on the left means lean right, and keep going.
-    const float lu = urgency(s.tofLeftMm,  cfg.sideClearMm, cfg.stopMm);
-    const float ru = urgency(s.tofRightMm, cfg.sideClearMm, cfg.stopMm);
-    if (lu > 0 || ru > 0) {
-      const float tb = (lu >= ru) ? -lu : ru;
-      if (fabsf(tb) > fabsf(bias)) bias = tb;
-    }
-
+    // The ToFs act on their own, crisply, in PH_LANE/PH_AVOID (turn away at
+    // tofAvoidMm) - no gradual lean here, so the robot runs straight until then.
     const float turn = cfg.cruiseMmps * cfg.veerGain * bias;
     return {cfg.cruiseMmps - turn, cfg.cruiseMmps + turn};
   }

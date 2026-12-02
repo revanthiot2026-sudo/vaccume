@@ -185,18 +185,12 @@ async function rediscover() {
   }
 }
 
-// Brushes + vacuum only. The wheels belong to Manual Control, so starting the
-// brushes never overrides where you are driving.
-export async function startCleaning() {
-  const queue = scored().map((r) => r.name);
-  return cmd('start', {
-    brushOn: true, nav: 'Brushes on', progress: 0, elapsed: 0, area: 0, path: [],
-    queue, qi: 0, room: queue[0] || 'Kitchen', startedAt: Date.now(), startBattery: S.robot.battery ?? 100,
-  });
-}
-
-// Opt-in: the robot drives itself and dodges obstacles.
-export const startAuto = (extra = {}) => cmd('auto', { status: 'CLEANING', nav: 'Auto cleaning', progress: 0, elapsed: 0, area: 0, path: [], ...extra });
+// Auto clean runs the lane pattern (straight lane, U-turn, next lane) - the robot also
+// has a bounce mode in flash, so say which one every time rather than inherit it.
+export const startAuto = async (extra = {}) => {
+  await tune('serpentine', 1);
+  return cmd('auto', { status: 'CLEANING', nav: 'Auto cleaning', progress: 0, elapsed: 0, area: 0, path: [], ...extra });
+};
 
 // The robot's own map. Authoritative: it is built at the pose the robot corrected
 // against the map itself, where lidarmap.js can only replay whatever odometry
@@ -364,7 +358,7 @@ async function pollRobot() {
       fw: t.fw, uptime: t.uptime, heap: t.heap,
       stepsL: t.stepsL ?? null, stepsR: t.stepsR ?? null, movingL: !!t.movingL, movingR: !!t.movingR,
       invL: !!t.invL, invR: !!t.invR, brushOn: !!t.brushOn, lineOn: t.lineOn !== false, lineActiveLow: t.lineActiveLow !== false, avoidOn: t.avoidOn !== false, blockedBy: t.blockedBy || '', vacWithStart: t.vacWithStart !== false, stepperEnPin: t.stepperEnPin ?? null, loopMaxMs: t.loopMaxMs ?? null,
-      planPhase: t.planPhase ?? null, lanes: t.lanes ?? 0, lidarOk: !!t.lidarOk, lidarRevs: t.lidarRevs ?? 0,
+      planPhase: t.planPhase ?? null, lanes: t.lanes ?? 0, lidarOk: !!t.lidarOk, lidarRevs: t.lidarRevs ?? 0, lidarMasked: t.lidarMasked ?? 0, lidarCw: t.lidarCw !== false,
       lidarPackets: t.lidarPackets ?? 0, lidarBad: t.lidarBad ?? 0, lidarHz: lidarHz(t.lidarRevs),
       houseW: t.houseW ?? 8000, houseH: t.houseH ?? 6000,
       clock: t.clock || '', clockOk: !!t.clockOk, tz: t.tz ?? null, nextRunMin: t.nextRunMin ?? null,

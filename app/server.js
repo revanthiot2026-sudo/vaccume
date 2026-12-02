@@ -96,7 +96,27 @@ app.post('/api/device/checkin', (req, res) => {
   d.at = Date.now();
 
   // One instruction per check-in keeps the reply small and the ordering obvious.
-  res.json({ ok: true, cmd: d.queue.shift() || null, want: d.map ? '' : 'map' });
+  const want = d.map ? '' : 'map';
+  if (d.queue.length) return res.json({ ok: true, cmd: d.queue.shift(), want });
+
+  // Nothing queued: hold the reply up to `hold` ms (the robot opts in; old firmware
+  // sends none and gets the old immediate answer). A button pressed meanwhile goes out
+  // on THIS response via enqueue(), instead of waiting for the next check-in - which
+  // is what made every manual command and schedule change take 2-3 s.
+  const hold = Math.min(Math.max(Number(req.body.hold) || 0, 0), 2000);
+  if (!hold) return res.json({ ok: true, cmd: null, want });
+  if (d.waiter) d.waiter.reply(null);            // a newer check-in replaces an old hold
+  const w = {
+    reply(cmd) {
+      clearTimeout(w.timer);
+      if (d.waiter === w) d.waiter = null;
+      if (!res.headersSent) res.json({ ok: true, cmd, want });
+    },
+  };
+  w.timer = setTimeout(() => w.reply(null), hold);
+  d.waiter = w;
+  // res, not req: req 'close' can fire as soon as the body has been read.
+  res.on('close', () => { if (d.waiter === w) { clearTimeout(w.timer); d.waiter = null; } });
 });
 
 // Queue something for the robot to do on its next check-in. Commands are fire and
@@ -107,6 +127,7 @@ function enqueue(req, item) {
   if (d.key !== req.get('x-robot-key')) return null;
   if (d.queue.length > 16) d.queue.shift();      // a robot that stopped collecting
   d.queue.push(item);
+  if (d.waiter) d.waiter.reply(d.queue.shift()); // robot is waiting right now: send it
   return d;
 }
 
@@ -260,4 +281,7 @@ const port = process.env.PORT || 3000;
 // and answer nothing. RAILWAY_ENVIRONMENT is set by Railway on every deploy.
 const deployed = !!(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID);
 const host = process.env.HOST || (deployed ? '0.0.0.0' : '127.0.0.1');
-app.listen(port, host, () => console.log(`Vacuum app → http://${host}:${port}`));
+app.listen(port, host, () => console.log(`Vacuum app → http://localhost:${port}`));
+// Windows can resolve "localhost" to ::1 first, and a server on 127.0.0.1 alone then
+// answers "refused". Also bind IPv6 loopback - still this machine only.
+if (host === '127.0.0.1') app.listen(port, '::1').on('error', () => {});

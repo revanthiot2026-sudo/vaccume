@@ -142,3 +142,16 @@ assert.equal(dropped.length, 1);
 assert.equal(new Date(dropped[0].at).getHours(), 17, 'the 17:20 is the overflow');
 
 console.log('schedule slot conversion ok');
+
+/* ------------------------------------------------------------ voice commands */
+import { parseCommand } from './public/voice.js';
+for (const [said, want] of [
+  ['forward', 'forward'], ['Go forward', 'forward'], ['go', 'forward'], ['move ahead', 'forward'],
+  ['back', 'backward'], ['go backwards', 'backward'], ['reverse', 'backward'],
+  ['turn left', 'left'], ['Right!', 'right'],
+  ['stop', 'stop'], ['please stop now', 'stop'],
+  ['start cleaning', 'clean'], ['stop cleaning', 'stop'],
+  ['go home', 'home'], ['go back home', 'home'], ['return to dock', 'home'],
+  ['hello there', null], ['', null],
+]) assert.equal(parseCommand(said), want, `"${said}"`);
+console.log('voice commands ok');

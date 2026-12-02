@@ -1,7 +1,7 @@
 // One function per screen. Each gets the <div id="view"> element and fills it.
 import {
   $, esc, pad, clamp, hhmmss, level, cfg, auth, S, P, C, save, activeMap, scored, roomBy,
-  DOCK, DEFAULT_ROOMS, startCleaning, startAuto, stopCleaning, returnHome, manual,
+  DOCK, DEFAULT_ROOMS, startAuto, stopCleaning, returnHome, manual,
   analyzeDirt, applyPrediction, DIRT_TYPES, getDoc, addDoc, deleteDoc,
   hardwareMode, tune, simOn, withTimeout, paired, pairRobot, unpairRobot, cmd,
   robotSched, pushSchedules, robotMap,
@@ -172,29 +172,65 @@ function drawLanePlan(ctx, m, ox, oy, k) {
 // navigates on - built at the pose it corrected by matching each scan against the
 // map, so it does not smear the way a pure odometry replay does.
 //   '.' never seen   '-' floor   '*' floor already cleaned   '#' wall
-function drawGrid(cv, m) {
-  const [ctx, W, H] = fit(cv, 340);
-  const k = Math.min(W / m.w, H / m.h);          // square cells, whatever the canvas
-  const ox = (W - m.w * k) / 2, oy = (H - m.h * k) / 2;
-  ctx.fillStyle = '#0b1220';
-  ctx.fillRect(0, 0, W, H);
-
-  const paint = { '-': '#1e293b', '*': '#15803d', '#': '#7dd3fc' };
+// Cell-index box around everything seen plus the robot, so a 3 x 3 m room fills the
+// canvas instead of sitting as a speck in the middle of the 8 x 6 m grid.
+function seenBox(m) {
+  const rx = Math.floor((m.x - m.x0) / m.cell), ry = Math.floor((m.y - m.y0) / m.cell);
+  let x0 = rx, x1 = rx, y0 = ry, y1 = ry;
   for (let iy = 0; iy < m.h; iy++) {
     for (let ix = 0; ix < m.w; ix++) {
-      const c = paint[m.g[iy * m.w + ix]];
+      if (m.g[iy * m.w + ix] === '.') continue;
+      if (ix < x0) x0 = ix; if (ix > x1) x1 = ix; if (iy < y0) y0 = iy; if (iy > y1) y1 = iy;
+    }
+  }
+  const pad = 4, side = Math.max(x1 - x0 + 1, y1 - y0 + 1, 20) + pad * 2;
+  return { bx: (x0 + x1 + 1) / 2 - side / 2, by: (y0 + y1 + 1) / 2 - side / 2, side };
+}
+
+function drawGrid(cv, m) {
+  const [ctx, W, H] = fit(cv, 360);
+  const box = seenBox(m);
+  const k = Math.min(W, H) / box.side;           // square cells, whatever the canvas
+  // Cell (ix, iy) is drawn at (ox + ix*k, oy + (h-1-iy)*k). Grid row 0 is the LOW
+  // world Y and canvas Y grows downward, so rows are flipped or the room is mirrored.
+  // Chosen so the box's centre lands on the canvas centre.
+  const ox = W / 2 - (box.bx + box.side / 2) * k;
+  const oy = H / 2 - (m.h - (box.by + box.side / 2)) * k;
+  const bg = ctx.createRadialGradient(W / 2, H / 2, 10, W / 2, H / 2, Math.max(W, H) * 0.7);
+  bg.addColorStop(0, '#1e1b4b'); bg.addColorStop(1, '#0b1020');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const paint = { '-': '#334155', '*': '#10b981', '#': '#38bdf8' };
+  for (let iy = 0; iy < m.h; iy++) {
+    for (let ix = 0; ix < m.w; ix++) {
+      const ch = m.g[iy * m.w + ix];
+      const c = paint[ch];
       if (!c) continue;                          // never seen: leave it dark
       ctx.fillStyle = c;
-      // Grid row 0 is the LOW world Y, and canvas Y grows downward, so rows are
-      // drawn bottom-up or the whole room comes out mirrored.
+      ctx.shadowBlur = ch === '#' ? 6 : 0;
+      ctx.shadowColor = '#38bdf8';
       ctx.fillRect(ox + ix * k, oy + (m.h - 1 - iy) * k, Math.ceil(k), Math.ceil(k));
     }
   }
+  ctx.shadowBlur = 0;
 
   drawLanePlan(ctx, m, ox, oy, k);
 
   const px = (x) => ox + ((x - m.x0) / m.cell) * k;
-  const py = (y) => oy + (m.h - 1 - (y - m.y0) / m.cell) * k;
+  const py = (y) => oy + (m.h - (y - m.y0) / m.cell) * k;     // world y -> canvas, same frame as the cells
+
+  // The route the robot has driven this run, recorded on the robot itself (so it
+  // survives a reload of this page), ending at where it is now.
+  if ((m.route || []).length > 1) {
+    ctx.strokeStyle = '#f472b6';
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    m.route.forEach(([x, y], i) => (i ? ctx.lineTo(px(x), py(y)) : ctx.moveTo(px(x), py(y))));
+    ctx.lineTo(px(m.x), py(m.y));
+    ctx.stroke();
+  }
 
   if (m.seeking) {                               // where it is heading next
     ctx.strokeStyle = '#facc15';
@@ -224,6 +260,13 @@ function drawGrid(cv, m) {
   ctx.fillRect(12, H - 18, (1000 / m.cell) * k, 2);
   ctx.fillText('1 m', 12, H - 24);
 }
+
+// The robot's grid, kept between repaints. The Map screen repaints on every 1.5 s
+// telemetry push; fetching the grid afresh each time meant the browser's own point
+// cloud was drawn first and the robot's grid a moment later - two different maps
+// flickering on one canvas. Now the last grid is drawn straight away and refreshed
+// in the background, at most every 2.5 s.
+let lastGrid = null, gridAt = 0, gridBusy = false;
 
 // The room the LiDAR has built so far: every revolution replayed into one frame,
 // so walls and furniture stay on screen after the beam has moved past them.
@@ -487,44 +530,28 @@ function homemap(el) {
 }
 
 /* ------------------------------------------------------- cleaning control */
+// Brushes and suction run only in auto clean (or from the Manual page's own switch),
+// so Start means exactly one thing: clean the room lane by lane.
 function start(el) {
-  const on = S.robot.brushOn;
   el.innerHTML = `<div class="card center">
     <div style="font-size:52px">🧹</div>
-    <h3 style="font-size:16px;color:var(--ink)">Cleaning brushes ${on ? 'are running' : 'and vacuum'}</h3>
-    <p class="hint" style="max-width:460px">Starts the brush motors and the vacuum. It does <b>not</b> drive the robot —
-      steer it yourself from <a href="#manual">Manual Control</a>, which keeps working while the brushes run.</p>
-    <button class="btn ${on ? 'red' : ''}" id="go" style="min-width:220px">${on ? 'STOP BRUSHES' : 'START CLEANING'}</button>
+    <h3 style="font-size:16px;color:var(--ink)">Auto clean — lane by lane</h3>
+    <p class="hint" style="max-width:460px">Like a robot vacuum: drives a straight lane to the wall, U-turns one
+      brush-width over, runs the next lane back, and repeats across the room. Then it crosses to any patch the
+      map says it missed, and returns to the dock.</p>
+    <p class="hint" style="max-width:460px">The brushes start first (slowly) and the wheels follow a second later.
+      Suction runs only while the wheels are moving.</p>
+    <button class="btn violet" id="auto" style="min-width:240px">START AUTO CLEAN</button>
     <div id="m" class="hint"></div>
-    <div class="row" style="justify-content:center;gap:8px;margin-top:6px">
-      <button class="btn ghost" data-sw="brush:${on ? 'off' : 'on'}" style="padding:6px 12px;font-size:12px">Brush motors ${on ? 'OFF' : 'ON'} only</button>
-      <button class="btn ghost" data-sw="vac:${S.robot.vacuumWanted ? 'off' : 'on'}" style="padding:6px 12px;font-size:12px">Vacuum ${S.robot.vacuumWanted ? 'OFF' : 'ON'} only</button>
-    </div>
-    <p class="hint" style="max-width:460px">Test one load at a time while driving on the floor to find which one upsets the wheels.
-      Brushes: <b>${on ? 'ON' : 'off'}</b> · Suction: <b>${S.robot.vacuumWanted
-        ? (S.robot.vacuum ? 'ON' : 'armed — waiting for the wheels')
-        : 'off'}</b>
-      <span class="hint">Suction only runs while the robot is moving: parked, it picks nothing up and
-      the vacuum motor is the biggest single draw on the battery.</span></p>
-    <p class="hint" style="max-width:460px;margin-top:18px">Want it to drive itself instead, dodging obstacles?
-      <button class="btn ghost" id="auto" style="padding:4px 10px;font-size:12px">AUTO CLEAN</button></p>
+    <p class="hint">Want the brushes while you drive it yourself? Use the <a href="#manual">Manual Control</a> page.</p>
     <a href="#dashboard" class="hint">Cancel</a></div>`;
-  $('#go').onclick = async (e) => {
+  $('#auto').onclick = async (e) => {
     e.target.disabled = true;
-    const r = on ? await stopCleaning() : await startCleaning();
-    $('#m').innerHTML = r.ok
-      ? `<span style="color:var(--green)">✓ Brushes ${on ? 'stopped' : 'running'}</span>`
-      : `<span style="color:var(--red)">✗ ${esc(r.reason || 'robot did not answer')}</span>`;
+    const r = await startAuto();
+    if (r.ok) return go('cleaning');
+    $('#m').innerHTML = `<span style="color:var(--red)">✗ ${esc(r.reason || 'robot did not answer')}</span>`;
     e.target.disabled = false;
   };
-  $('#auto').onclick = async () => { await startAuto(); go('cleaning'); };
-  el.querySelectorAll('[data-sw]').forEach((b) => {
-    b.onclick = async () => {
-      const r = await cmd(b.dataset.sw);
-      $('#m').innerHTML = r.ok ? `<span style="color:var(--green)">✓ ${esc(b.dataset.sw)}</span>` : `<span style="color:var(--red)">✗ ${esc(r.reason || 'no answer')}</span>`;
-      setTimeout(() => start(el), 1200);   // poller will have the new brush/vacuum state by then
-    };
-  });
 }
 
 const stop = (el) => bigButton(el, {
@@ -575,9 +602,22 @@ function manualScreen(el) {
       <span></span><button data-d="backward">↓</button><span></span>
     </div>
     <p class="hint">Forward · Left · Stop · Right · Backward — each press is sent straight to the ESP32.</p>
+    <p class="hint">🎙 Or press <b>Voice</b> (top right) and say <b>forward</b>, <b>back</b>, <b>left</b>, <b>right</b>, <b>stop</b>, <b>start cleaning</b> or <b>go home</b>.</p>
+    <button class="btn ${S.robot.brushOn ? 'red' : ''}" id="brush" style="min-width:220px">🧹 BRUSHES ${S.robot.brushOn ? 'OFF' : 'ON'}</button>
+    <p class="hint" style="margin-top:-6px">Brushes: <b>${S.robot.brushOn ? 'running (slow)' : 'off'}</b> — in manual mode they run only when you switch them on here.</p>
     <canvas id="cv" style="max-width:520px"></canvas>
     <div class="hint" id="last">Last command: ${esc(S.robot.command || 'none')}</div></div>`;
   drawHouse($('#cv'), { h: 220 });
+  $('#brush').onclick = async (e) => {
+    const want = !S.robot.brushOn;
+    e.target.disabled = true;
+    const r = await cmd('brush:' + (want ? 'on' : 'off'), { brushOn: want });
+    if (!r.ok) S.robot.brushOn = !want;            // cmd() set it optimistically; undo
+    manualScreen(el);                              // redraw the button, then report
+    const last = $('#last');
+    last.textContent = r.ok ? `✓ Brushes ${want ? 'on' : 'off'}` : `✗ Not delivered (${r.reason || 'robot did not answer'})`;
+    last.style.color = r.ok ? 'var(--green)' : 'var(--red)';
+  };
   el.querySelectorAll('[data-d]').forEach((b) => {
     b.onclick = async () => {
       const last = $('#last');
@@ -705,6 +745,19 @@ function lidar(el) {
       <div class="kv"><span>Mapped</span><b>${mappedArea(view.cloud).toFixed(1)} m² · ${view.cloud.size.toLocaleString()} cells</b></div>
       <div class="kv"><span>Cell size</span><b>${CELL_MM} mm</b></div>
       <button class="btn ghost" id="clr" style="width:100%;margin-top:10px">CLEAR ROOM MAP</button>
+      <h3 style="margin-top:16px">LiDAR direction</h3>
+      <div class="kv"><span>Angles</span><b>${r.lidarCw ? 'clockwise → mirrored (X2 standard)' : 'used as-is'}</b></div>
+      <p class="hint" style="margin:6px 0">Check once: hold your hand ~20 cm from the robot's <b>left</b> side. On the live
+        sweep (nose to the right) it must appear at the <b>top</b>. If it shows at the bottom, press Mirror. That clears the
+        map and the body mask, so learn the body again afterwards.</p>
+      <button class="btn ghost" id="mirror" style="width:100%" ${paired() ? '' : 'disabled'}>MIRROR LIDAR</button>
+      <h3 style="margin-top:16px">Robot's own body (vacuum motor)</h3>
+      <div class="kv"><span>Ignored bearings</span><b>${live ? (r.lidarMasked ? `${r.lidarMasked} × 5° — only out to the motor's range` : tag('Not learnt', 't-amber')) : '—'}</b></div>
+      <p class="hint" style="margin:6px 0">Put the robot on open floor, ~40 cm from walls and furniture. It spins slowly for 10 s and learns what never moves with it — the vacuum motor. Objects further out on the same bearing still count.</p>
+      <div class="grid g2" style="gap:8px">
+        <button class="btn violet" id="learn" ${paired() ? '' : 'disabled'}>LEARN BODY (10 s)</button>
+        <button class="btn ghost" id="forget" ${paired() ? '' : 'disabled'}>FORGET</button>
+      </div>
     </div>
 
     <div class="card" style="grid-column:span 2">
@@ -731,21 +784,27 @@ function lidar(el) {
   // the authoritative one: it is built at the pose the robot corrected by matching
   // each scan against the map, where this reconstruction can only replay whatever
   // odometry claimed at the time, drift included.
-  drawRoomMap($('#cvmap'), view, nearMm);
-  robotMap().then((r) => {
+  const showGrid = (m) => {
     const src = $('#mapsrc');
     if (!src) return;                                     // screen moved on
-    if (!r.ok || !r.map || !r.map.g) {
-      src.textContent = live ? '— browser reconstruction (robot map unavailable)' : '— simulated';
-      return;
-    }
-    const m = r.map;
     src.textContent = `— built by the robot · ${m.coverage}% of ${(m.free * m.cell * m.cell / 1e6).toFixed(1)} m² floor cleaned · ${m.fixes} pose fixes`;
     drawGrid($('#cvmap'), m);
     const cov = $('#cov');
     if (cov) cov.innerHTML = `<b>${m.coverage}%</b> · ${m.cleaned}/${m.free} cells`
       + (m.seeking ? ' · <span style="color:var(--amber)">crossing to an uncleaned area</span>' : '');
-  });
+  };
+  if (lastGrid && paired()) showGrid(lastGrid);
+  else drawRoomMap($('#cvmap'), view, nearMm);
+  if (paired() && !gridBusy && Date.now() - gridAt > 2500) {
+    gridBusy = true;
+    robotMap().then((r) => {
+      gridBusy = false;
+      gridAt = Date.now();
+      if (r.ok && r.map && r.map.g) { lastGrid = r.map; showGrid(lastGrid); return; }
+      const src = $('#mapsrc');
+      if (src && !lastGrid) src.textContent = live ? '— browser reconstruction (robot map unavailable)' : '— simulated';
+    });
+  }
   const [ctx, W, H] = fit($('#cv'), 300);
   let sweep = 0;
   const frame = () => {
@@ -755,7 +814,27 @@ function lidar(el) {
   };
   frame();
 
-  $('#clr').onclick = () => { clearLidarMap(); SIM_CLOUD.clear(); lidar(el); };
+  // Clears the robot's map too. "reset" also zeroes the pose, so do it at the dock.
+  $('#clr').onclick = async () => {
+    clearLidarMap(); SIM_CLOUD.clear(); lastGrid = null;
+    if (paired()) await cmd('reset');
+    lidar(el);
+  };
+  // The robot reports progress in its nav text ("Learning…", then "Masked N sectors…").
+  $('#learn').onclick = async () => {
+    if (!confirm('The robot will spin in place for 10 seconds. Is it on open floor?')) return;
+    const r = await cmd('cal:mask');
+    if (!r.ok) alert(`Not delivered (${r.reason || 'robot did not answer'})`);
+  };
+  $('#mirror').onclick = async () => {
+    const r = await tune('lidarcw', S.robot.lidarCw ? 0 : 1);
+    if (!r.ok) return alert(`Not delivered (${r.reason || 'robot did not answer'})`);
+    lastGrid = null; clearLidarMap(); SIM_CLOUD.clear();
+  };
+  $('#forget').onclick = async () => {
+    const r = await tune('maskclear', 1);
+    if (!r.ok) alert(`Not delivered (${r.reason || 'robot did not answer'})`);
+  };
 }
 
 /* --------------------------------------------------------------- priority */
@@ -966,11 +1045,11 @@ function hardware(el) {
       <label class="hint">IP Address<input id="ip" value="${esc(h.ip || '')}"></label>
       <label class="hint">Signal Strength (${h.signal ?? 0}%)<input type="range" min="0" max="100" id="signal" value="${h.signal ?? 0}"></label>`,
     Robot: `<label class="hint">Robot Name<input id="name" value="${esc(h.name || '')}"></label>
-      <label class="hint">Cleaning speed (${h.speed ?? 60}% = ${(h.speed ?? 60) * 3} mm/s)<input type="range" id="speed" min="10" max="100" value="${h.speed ?? 60}"></label>
-      <label class="hint">Manual / forward speed (${h.manual ?? 150} mm/s)<input type="range" id="manual" min="30" max="400" step="10" value="${h.manual ?? 150}"></label>
-      <label class="hint">Acceleration (${h.accel ?? 400} mm/s²)<input type="range" id="accel" min="50" max="1200" step="50" value="${h.accel ?? 400}"></label>
-      <label class="hint">Main brush speed (${h.brushPct ?? 33}%) — lower it if the machine shakes<input type="range" id="brushPct" min="0" max="100" value="${h.brushPct ?? 33}"></label>
-      <label class="hint">Side brush speed (${h.sidePct ?? 29}%)<input type="range" id="sidePct" min="0" max="100" value="${h.sidePct ?? 29}"></label>
+      <label class="hint">Cleaning speed (${h.speed ?? 87}% = ${(h.speed ?? 87) * 3} mm/s)<input type="range" id="speed" min="10" max="100" value="${h.speed ?? 87}"></label>
+      <label class="hint">Manual / forward speed (${h.manual ?? 300} mm/s)<input type="range" id="manual" min="30" max="400" step="10" value="${h.manual ?? 300}"></label>
+      <label class="hint">Acceleration (${h.accel ?? 900} mm/s²) — keep it high: a slow ramp lingers where the steppers buzz<input type="range" id="accel" min="50" max="1200" step="50" value="${h.accel ?? 900}"></label>
+      <label class="hint">Main brush speed (${h.brushPct ?? 47}%) — below ~40% the robot runs it at 40% anyway, or the motor stalls and whines; 0 = off<input type="range" id="brushPct" min="0" max="100" value="${h.brushPct ?? 47}"></label>
+      <label class="hint">Side brush speed (${h.sidePct ?? 43}%)<input type="range" id="sidePct" min="0" max="100" value="${h.sidePct ?? 43}"></label>
       <label class="hint">ToF stop distance (cm)<input type="number" id="tofStop" min="3" max="60" value="${h.tofStop ?? 12}"></label>
       <div class="kv" style="margin-top:8px"><span><b>Motor direction</b><br><span class="hint">Lift the robot, press a wheel test, and tick the box if that wheel spins <i>backwards</i>. Saved on the robot.</span></span></div>
       <label class="kv"><span>Left motor reversed</span><input type="checkbox" data-inv="invl" ${S.robot.invL ? 'checked' : ''} style="width:auto"></label>
@@ -984,7 +1063,7 @@ function hardware(el) {
         <input type="checkbox" data-inv="line" ${S.robot.lineOn === false ? '' : 'checked'} style="width:auto"></label>
       <label class="kv"><span>Invert cliff sensor reading<br><span class="hint">Use if it says DROP while the robot sits on the floor.</span></span>
         <input type="checkbox" data-inv="linelow" ${S.robot.lineActiveLow === false ? '' : 'checked'} style="width:auto"></label>
-      <label class="kv"><span><b>Start Cleaning also runs the vacuum</b><br><span class="hint">Untick to make Start Cleaning brush-motors only. The vacuum relay on GPIO2 is a separate load from the BO motors.</span></span>
+      <label class="kv"><span><b>Start Cleaning also runs the vacuum</b><br><span class="hint">Untick to make Start Cleaning brush-motors only. The vacuum runs only in auto cleaning, never in manual. Relay IN goes to GPIO23 (D23), not GPIO2.</span></span>
         <input type="checkbox" data-inv="vac" ${S.robot.vacWithStart === false ? '' : 'checked'} style="width:auto"></label>
       <label class="kv"><span><b>Obstacle avoidance</b><br><span class="hint">Off = cleaning just drives, ignoring ToF, LiDAR and cliff sensors. Use it to prove the sensors are the problem.</span></span>
         <input type="checkbox" data-inv="avoid" ${S.robot.avoidOn === false ? '' : 'checked'} style="width:auto"></label>

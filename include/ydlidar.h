@@ -33,21 +33,42 @@ class YDLidar {
   // chassis leads, which is the same thing to the sensor -- is one number here
   // instead of a sign change scattered through the planner. Must be a multiple of 5.
   int16_t frontDeg = 0;
+  // The X2 reports angles increasing CLOCKWISE seen from above (YDLIDAR's own SDK
+  // inverts them for ROS). Everything here - sectors, the planner's "left", the map -
+  // is counter-clockwise, so the firmware sets this and angles are mirrored as they
+  // arrive. Left at false, the scan is a mirror image: obstacles on the left read as
+  // right, and every turn rotates the map the wrong way, doubling every wall.
+  bool clockwise = false;
 
   // Sectors that look out at the robot's own body. A LiDAR bolted to a chassis sees
   // parts of that chassis - here the dust canister sitting behind it - at a fixed
   // bearing and a fixed range on every single revolution. Left in, that is a
   // permanent obstacle the planner steers around and can never escape, and a wall
   // the map draws through the middle of the room. minRange only hides what is nearer
-  // than the mounting posts; this hides a whole bearing.
-  uint8_t maskedSector[LIDAR_SECTORS] = {0};   // 1 = drop every return here
+  // than the mounting posts.
+  // Per sector, a range cutoff rather than a yes/no: returns at or inside it are the
+  // body (here the vacuum motor sitting behind the LiDAR) and are dropped, anything
+  // further out on the same bearing - past the edge of the motor - is still a real
+  // obstacle. Blanking the whole bearing made a blind wedge behind the robot.
+  uint16_t maskMm[LIDAR_SECTORS] = {0};        // 0 = not masked
+  static const uint16_t MASK_MARGIN_MM = 60;   // vibration / beam-width slack past the body
 
   YDLidar() { clear(); }
 
-  void clearMask() { memset(maskedSector, 0, sizeof maskedSector); }
+  // Sector k in the ROBOT's frame: k * 5 degrees counter-clockwise from the nose.
+  // `sector` is in the sensor's own frame; this folds frontDeg in, so the map, the
+  // app and the planner all agree on where the nose is.
+  uint16_t robotSector(int k) const {
+    return sector[(((k + frontDeg / 5) % LIDAR_SECTORS) + LIDAR_SECTORS) % LIDAR_SECTORS];
+  }
+  void robotScan(uint16_t* out) const {
+    for (int k = 0; k < LIDAR_SECTORS; k++) out[k] = robotSector(k);
+  }
+
+  void clearMask() { memset(maskMm, 0, sizeof maskMm); }
   int maskedCount() const {
     int n = 0;
-    for (int i = 0; i < LIDAR_SECTORS; i++) if (maskedSector[i]) n++;
+    for (int i = 0; i < LIDAR_SECTORS; i++) if (maskMm[i]) n++;
     return n;
   }
 
@@ -55,8 +76,9 @@ class YDLidar {
   // Call beginMask(), let a few seconds of revolutions go by, then endMask(). The
   // robot's own body is the thing that returns a SHORT range in the SAME sector on
   // every revolution without that range ever moving. Real obstacles come and go, and
-  // their range changes as the robot does - even a wall it is parked against drifts
-  // by more than a few millimetres across a hundred sweeps.
+  // their range changes as the robot does. Spin the robot in place while learning
+  // (the firmware does): the chassis turns WITH the sensor and stays put in its frame,
+  // the room sweeps past, so even a wall it was parked beside cannot pass as body.
   void beginMask() {
     calRevs_ = 0;
     for (int i = 0; i < LIDAR_SECTORS; i++) { calSeen_[i] = 0; calMin_[i] = 0xFFFF; calMax_[i] = 0; }
@@ -74,7 +96,7 @@ class YDLidar {
       if ((uint32_t)calSeen_[i] * 100 < (uint32_t)calRevs_ * pct) continue;  // intermittent
       if (calMax_[i] > maxMm) continue;                                      // too far away
       if (calMax_[i] - calMin_[i] > spread) continue;                        // it moves
-      maskedSector[i] = 1;
+      maskMm[i] = calMax_[i] + MASK_MARGIN_MM;
       n++;
     }
     return n;
@@ -210,8 +232,9 @@ class YDLidar {
       float a = fsa + dstep * i;
       while (a >= 360.0f) a -= 360.0f;
       while (a < 0.0f) a += 360.0f;
+      if (clockwise && a > 0.0f) a = 360.0f - a;  // mirror into counter-clockwise
       const int s = (int)(a / 5.0f) % LIDAR_SECTORS;
-      if (maskedSector[s]) continue;      // the robot's own body: never an obstacle
+      if (mm <= maskMm[s]) continue;      // the robot's own body: never an obstacle
       // Nearest wins, in both the live map and the revolution being collected.
       if (sector[s] == LIDAR_NO_ECHO || mm < sector[s]) sector[s] = mm;
       if (acc_[s] == LIDAR_NO_ECHO || mm < acc_[s]) acc_[s] = mm;

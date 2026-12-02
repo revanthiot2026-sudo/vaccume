@@ -32,6 +32,11 @@ enum : uint8_t {
   CELL_OCCUPIED = 1 << 1,   // something returned from it
   CELL_CLEANED  = 1 << 2,   // the brush head has passed over it
 };
+// Bits 3-7: wall evidence, 0..31. A return adds HIT, a beam passing through takes
+// MISS away, and CELL_OCCUPIED is simply "evidence >= OCC_AT". Without this a wall,
+// once drawn, could never be erased: one bad scan mid-turn left a ghost wall in the
+// middle of the room for the rest of the run, and the planner steered round it.
+static const uint8_t EV_SHIFT = 3, EV_MAX = 31, EV_HIT = 6, EV_MISS = 1, EV_OCC_AT = 6;
 
 class GridMap {
  public:
@@ -52,16 +57,27 @@ class GridMap {
 
   // ------------------------------------------------------------------ building
   // Fold one revolution in at the given pose. Every cell the beam passes through is
-  // floor; the cell it stops in is wall. A sector with no echo still clears the
-  // space in front of it out to `maxMm`, which is how open floor gets mapped at all.
-  void integrate(float px, float py, float th, const uint16_t* sector, int n, uint16_t maxMm) {
+  // floor; the cell it stops in is wall. A sector with no echo clears the space in
+  // front of it out to `noEchoMm` only (0 = out to maxMm): "no echo" also means glass,
+  // black furniture, or a bearing masked off as the robot's own body, and clearing
+  // 8 m of floor along it drew open floor straight through the walls.
+  //
+  // Two passes: all the misses first, then all the hits, so a beam grazing a corner
+  // cannot erase a wall cell another beam of the SAME scan has just hit.
+  void integrate(float px, float py, float th, const uint16_t* sector, int n,
+                 uint16_t maxMm, uint16_t noEchoMm = 0) {
     if (n <= 0) return;
-    for (int i = 0; i < n; i++) {
-      const float a = th + (i * 2.0f * GRID_PI) / n;
-      const uint16_t mm = sector[i];
-      const bool hit = mm > 0 && mm < maxMm;
-      const float r = hit ? (float)mm : (float)maxMm;
-      trace(px, py, px + cosf(a) * r, py + sinf(a) * r, hit);
+    if (!noEchoMm) noEchoMm = maxMm;
+    for (int pass = 0; pass < 2; pass++) {
+      for (int i = 0; i < n; i++) {
+        const float a = th + (i * 2.0f * GRID_PI) / n;
+        const uint16_t mm = sector[i];
+        const bool hit = mm > 0 && mm < maxMm;
+        const float r = hit ? (float)mm : (float)noEchoMm;
+        const float ex = px + cosf(a) * r, ey = py + sinf(a) * r;
+        if (pass == 0) trace(px, py, ex, ey, hit);
+        else if (hit) addEvidence(ixOf(ex), iyOf(ey), EV_HIT);
+      }
     }
   }
 
@@ -222,11 +238,19 @@ class GridMap {
     return n;
   }
 
-  void mark(int ix, int iy, uint8_t bits) {
-    if (inside(ix, iy)) cell[iy * GRID_W + ix] |= bits;
+  // +delta = evidence of a wall, -delta = a beam saw through it. Keeps CELL_OCCUPIED
+  // in step, so everything else reads the map exactly as before.
+  void addEvidence(int ix, int iy, int delta) {
+    if (!inside(ix, iy)) return;
+    uint8_t& c = cell[iy * GRID_W + ix];
+    int ev = (c >> EV_SHIFT) + delta;
+    ev = ev < 0 ? 0 : ev > EV_MAX ? EV_MAX : ev;
+    c = (uint8_t)((c & (CELL_KNOWN | CELL_CLEANED)) | CELL_KNOWN | (ev << EV_SHIFT) |
+                  (ev >= EV_OCC_AT ? CELL_OCCUPIED : 0));
   }
 
-  // Bresenham in cell space: free along the line, wall at the far end.
+  // Bresenham in cell space: free along the line. The far end is left to the caller
+  // (a hit there is evidence of a wall, added in integrate's second pass).
   void trace(float x0mm, float y0mm, float x1mm, float y1mm, bool hit) {
     int x0 = ixOf(x0mm), y0 = iyOf(y0mm);
     const int x1 = ixOf(x1mm), y1 = iyOf(y1mm);
@@ -235,11 +259,11 @@ class GridMap {
     int err = dx + dy;
     for (int guard = 0; guard < GRID_W + GRID_H; guard++) {
       if (x0 == x1 && y0 == y1) break;
-      mark(x0, y0, CELL_KNOWN);
+      addEvidence(x0, y0, -EV_MISS);
       const int e2 = 2 * err;
       if (e2 >= dy) { err += dy; x0 += sx; }
       if (e2 <= dx) { err += dx; y0 += sy; }
     }
-    mark(x1, y1, hit ? (uint8_t)(CELL_KNOWN | CELL_OCCUPIED) : CELL_KNOWN);
+    if (!hit) addEvidence(x1, y1, -EV_MISS);
   }
 };
